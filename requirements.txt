@@ -43,6 +43,9 @@ pydantic-settings==2.15.0
 jinja2==3.1.6
 
 # Security
+# MCP pulls in PyJWT's crypto extra. Pin the bundled OpenSSL 4.1.1 wheel
+# on the patch release that fixes the Fernet regressions in 51.0.0.
+cryptography==51.0.1
 itsdangerous==2.2.0
 # Called directly by src/auth/passwords.py; passlib (unmaintained since 2020,
 # and the only reason bcrypt was held at <4.1) was dropped in favour of it.

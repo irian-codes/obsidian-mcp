@@ -13,8 +13,9 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 RUN useradd -m -u 1000 -s /bin/bash appuser
 
 # Install Python dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir --only-binary=cryptography -r requirements.txt
+COPY requirements.txt requirements-constraints.txt ./
+RUN pip install --no-cache-dir --only-binary=cryptography \
+    -c requirements-constraints.txt -r requirements.txt
 
 # Copy application code
 COPY alembic.ini .

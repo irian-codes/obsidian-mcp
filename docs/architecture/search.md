@@ -360,7 +360,11 @@ c/50 chunks` says when an arm was full.
 the current exclusion globs before deduplication and reranking. Related
 search also checks its source. Excluded rows can consume candidate slots
 until the indexer removes their vectors. Pages may be short during this
-interval. The keyword arm still includes eligible keyword hits.
+interval. When every candidate is excluded, the exact fallback identifies
+eligible note IDs under the same owner and filters and reruns the limited
+query using those IDs. This rare scan projects only IDs and paths before
+retrieving the bounded chunks. The keyword arm still includes eligible
+keyword hits.
 
 **Degradation (D4).** Any exception from the embedding call — and only that
 call — makes the semantic arm unavailable: `ProviderInputTooLarge` →

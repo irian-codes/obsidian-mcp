@@ -1214,7 +1214,10 @@ retain their original bytes. Generated relative hrefs URI-encode the filesystem
 path with `quote(relative_target, safe="/")`: `/` separators and relative
 resolution survive, spaces become `%20`, and literal `%` becomes `%25`.
 The output path is relative to the linking note's post-move directory, including
-when the moved note rewrites its own self-link. Emitting raw spaces made an
+when the moved note rewrites its own self-link. A descendant href from a
+nested source gets a leading `./` before encoding and length checks. This
+prevents an identically named path at the vault root from winning resolution.
+Emitting raw spaces made an
 originally valid encoded link fail to render as a Markdown anchor; emitting a
 literal `%20` filename without escaping `%` could instead point at a space-named
 sibling. `%2520` therefore names a literal `%20` in a path, never a space after
@@ -2594,8 +2597,10 @@ at the source (row 14a, not retried, completed by `resume=true`).
 
 **Required hashes.** A cross-note move checks both whole files after planning
 and again before source removal. The latter check compares the destination
-against the newly published bytes, or the original bytes on a resume. A
-failed check before either publication leaves both notes untouched by this
+against the newly published bytes, or the original bytes on a resume.
+Each peer check also verifies that the peer's parent still resolves to
+its anchored directory. The fresh descriptor is used only for comparison.
+A failed check before either publication leaves both notes untouched by this
 call. A change after publication can leave two copies. These checks cannot
 make writes to two files atomic.
 
@@ -2607,7 +2612,9 @@ found it there; a source it did not write is "this call did not change it";
 a destination line says when it was re-checked), a `complete with:` line,
 the destination's `content_hash` when published and `index (destination): …`.
 When hashes are required, both partial and uncertain results tell the agent
-to stop and report. Any authorized recovery needs both current hashes.
+to stop and report. A successful insertion followed by drift is identified
+as an earlier publication. Its hash records that insertion and cannot
+authorize recovery. Any authorized recovery needs both current hashes.
 Optional mode names the exact recovery call (string arguments as ASCII-only
 JSON). In that mode every completing call omits
 `to_expected_hash` or passes a fresh one, and the line says so when the call

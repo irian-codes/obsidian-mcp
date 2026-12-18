@@ -400,6 +400,32 @@ def test_strict_destination_drift_after_insert_preserves_source(world, monkeypat
     assert payload_of(out)["reason"] == "destination_changed"
     assert read(world, src) == INBOX
     assert read(world, dst) == MOVED_MONEY + "\n# Another edit\n"
+    assert "this call inserted the task" in line_of(out, "destination:")
+    assert f"destination content_hash at insertion: {h(MOVED_MONEY)}" in out
+    assert "destination content_hash:" not in out
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_strict_destination_parent_rename_stops_source_removal(world, monkeypatch, replacement):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    key = setup_pair(world)
+    src, dst = "Inbox.md", "Projects/Money.md"
+    record = tools._record_note_events
+
+    async def rename_parent(uid, events):
+        await record(uid, events)
+        if (world.root / "Projects").is_dir():
+            (world.root / "Projects").rename(world.root / "Archived")
+            if replacement:
+                write(world, dst, MOVED_MONEY)
+
+    monkeypatch.setattr(tools, "_record_note_events", rename_parent)
+    out = run(tools.move_task_impl(src, key, dst, expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
+    assert code_of(out) == "task_move_incomplete", out
+    assert payload_of(out)["reason"] == "destination_changed"
+    assert read(world, src) == INBOX
+    assert (world.root / dst).exists() is replacement
+    assert read(world, "Archived/Money.md") == MOVED_MONEY
 
 
 def test_strict_uncertain_destination_publication_does_not_suggest_replay(world, monkeypatch):

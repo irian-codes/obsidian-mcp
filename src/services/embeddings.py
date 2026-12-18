@@ -11,7 +11,7 @@ from functools import lru_cache
 from typing import Awaitable, Callable, Literal, Protocol
 
 import httpx
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import ARRAY, Integer, any_, delete, literal, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import (
@@ -1575,6 +1575,10 @@ class OllamaProvider:
         return results
 
 
+def _input_token_bound(inputs: list[str]) -> int:
+    return sum(max(1, len(item.encode("utf-8"))) for item in inputs)
+
+
 class OpenAIProvider:
     """OpenAI / OpenAI-compatible provider. Uses native batch endpoint and
     retries 429/5xx with exponential backoff."""
@@ -1583,7 +1587,7 @@ class OpenAIProvider:
     MAX_ATTEMPTS = 3
     BASE_DELAY = 1.0
 
-    async def _post(self, inputs: list[str]) -> list[list[float]]:
+    async def _post(self, inputs: list[str], *, following_tokens: int = 0) -> list[list[float]]:
         url = f"{settings.openai_base_url.rstrip('/')}/embeddings"
         headers = {
             "Authorization": f"Bearer {settings.openai_api_key}",
@@ -1611,12 +1615,14 @@ class OpenAIProvider:
                     "OpenAI embedding price or budget could not be verified."
                 )
             budget = embedding_budget.BudgetLedger(path, mode, embedding_budget.token_limit(usd))
-            upper_tokens = sum(max(1, len(item.encode("utf-8"))) for item in inputs)
+            upper_tokens = _input_token_bound(inputs)
 
         async def reserve() -> None:
             nonlocal reservation
             if budget is not None:
-                reservation = await asyncio.to_thread(budget.reserve, upper_tokens)
+                reservation = await asyncio.to_thread(
+                    budget.reserve, upper_tokens, following_tokens=following_tokens
+                )
 
         async def parse(response: httpx.Response) -> list[list[float]]:
             data = response.json()
@@ -1675,9 +1681,16 @@ class OpenAIProvider:
         if not texts:
             return []
         out: list[list[float]] = []
+        # No vectors from a partial note can be committed. Check that the
+        # remaining slices can fit before buying any one of them. Reserve only
+        # the actual attempt, including on retries and concurrent workers.
+        bounded = settings.openai_embedding_budget_db is not None and len(texts) > self.OPENAI_BATCH_LIMIT
+        remaining = _input_token_bound(texts) if bounded else 0
         for start in range(0, len(texts), self.OPENAI_BATCH_LIMIT):
             sub = texts[start : start + self.OPENAI_BATCH_LIMIT]
-            out.extend(await self._post(sub))
+            if bounded:
+                remaining -= _input_token_bound(sub)
+            out.extend(await self._post(sub, following_tokens=remaining))
         return out
 
 
@@ -2469,6 +2482,13 @@ async def embed_note(
             "certified_hash and certified_path are one unit: pass both or "
             "neither"
         )
+    # The indexer's second read can already show a move (including a move
+    # out of scope) or an edit. Do not mix newer title/tags with an older body
+    # or disclose that body before the conditional certification can refuse.
+    if certified_path is not None and (
+        note.file_path != certified_path or note.content_hash != certified_hash
+    ):
+        raise StaleCertification(f"notes_metadata row {note.id} changed before embedding")
     # Off the event loop (#278, D8): the sectioner, the cleaner and the
     # chunker are pure functions of the body, and on a large note they are
     # seconds of CPU that would otherwise freeze every other request,
@@ -2876,6 +2896,30 @@ def embedding_excluded(path: str) -> bool:
     return any(fnmatch.fnmatch(path, pattern) for pattern in settings.embedding_exclude_patterns or ())
 
 
+async def eligible_vector_rows(session: AsyncSession, stmt, rows, exact_fallback: bool):
+    """Filter moved notes before the next sweep without hiding a nonempty result."""
+    eligible = [row for row in rows if not embedding_excluded(row.file_path)]
+    if not rows or eligible:
+        return eligible, exact_fallback
+
+    # A full window of excluded chunks can hide every in-scope note, even
+    # on an exact scan. Only on this path, discover eligible IDs under the
+    # original owner and filters. Keep chunk text and vectors out of that
+    # projection. One array parameter avoids a bind per note.
+    if not exact_fallback:
+        await session.execute(text("SET LOCAL enable_indexscan = off"))
+    paths = stmt.with_only_columns(
+        NoteEmbedding.note_id, NoteMetadata.file_path
+    ).order_by(None).limit(None).distinct()
+    ids = [row.note_id for row in await session.execute(paths)
+           if not embedding_excluded(row.file_path)]
+    if not ids:
+        return [], True
+    narrowed = stmt.where(NoteEmbedding.note_id == any_(literal(ids, type_=ARRAY(Integer))))
+    rows = await session.execute(narrowed)
+    return [row for row in rows if not embedding_excluded(row.file_path)], True
+
+
 async def semantic_arm_rows(
     session: AsyncSession,
     query_embedding: list[float],
@@ -2976,6 +3020,7 @@ async def semantic_arm_rows(
         await session.execute(text("SET LOCAL enable_indexscan = off"))
         rows = (await session.execute(stmt)).fetchall()
         exact_fallback = True
+    rows, exact_fallback = await eligible_vector_rows(session, stmt, rows, exact_fallback)
     chunk_rows = len(rows)
     fetched_at = time.monotonic()
 
@@ -2994,10 +3039,6 @@ async def semantic_arm_rows(
     #: first), kept only for `rerank=true` — the rows the dedupe drops.
     by_note: dict[int, list] = {}
     for row in rows:
-        # A move can re-key a vector before the sweep removes it. Apply
-        # exclusions before ranking, building previews or sending rerank text.
-        if embedding_excluded(row.file_path):
-            continue
         if with_rerank_text:
             by_note.setdefault(row.note_id, []).append(row)
         if row.note_id in seen:

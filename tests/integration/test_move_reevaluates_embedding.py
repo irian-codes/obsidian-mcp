@@ -193,6 +193,33 @@ async def move_with_the_indexer(root, frm: str, to: str) -> None:
 MOVERS = {"move_note": move_with_the_tool, "indexer": move_with_the_indexer}
 
 
+async def test_move_visible_at_metadata_reread_prevents_provider_submission(
+    sessionmaker, vault, monkeypatch
+):
+    """Move the file after the body read, before the second metadata query."""
+    note_id = await seed(sessionmaker, vault, INCLUDED, with_vector=False)
+    moved = False
+    run_in_thread = indexer.asyncio.to_thread
+
+    async def move_after_parse(fn, *args, **kwargs):
+        nonlocal moved
+        result = await run_in_thread(fn, *args, **kwargs)
+        if fn is indexer.parse_frontmatter and not moved:
+            moved = True
+            await move_with_the_tool(vault, INCLUDED, EXCLUDED)
+        return result
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("The excluded note reached the embedding provider")
+
+    monkeypatch.setattr(embeddings_service, "get_embeddings_batch", forbidden)
+    monkeypatch.setattr(indexer.asyncio, "to_thread", move_after_parse)
+    result = await indexer.embed_vault(user_id=None)
+    assert moved and result.attempted == 0
+    await indexer.embed_vault(user_id=None)
+    assert await state(sessionmaker, note_id) == (EXCLUDED, content_hash(BODY), 0)
+
+
 # ── certify, then move ──────────────────────────────────────────────────────
 
 

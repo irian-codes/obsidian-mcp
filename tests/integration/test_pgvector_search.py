@@ -269,6 +269,37 @@ async def test_semantic_search_orders_dedupes_and_scores(sessionmaker, seeded, m
     assert by_path["far.md"] == pytest.approx(0.0, abs=1e-6)
 
 
+async def test_excluded_window_does_not_hide_eligible_vectors(sessionmaker, seeded, monkeypatch):
+    """The first 50 candidates all belong to a note moved outside scope."""
+    from src.services.hybrid import hybrid_search
+
+    async def fixed_embedding(*args, **kwargs):
+        return QUERY
+
+    monkeypatch.setattr("src.services.embeddings.get_embedding", fixed_embedding)
+    monkeypatch.setattr(settings, "embedding_exclude_patterns", ["near.*"])
+    async with sessionmaker() as session:
+        session.add_all([
+            NoteEmbedding(note_id=seeded["near.md"], chunk_index=i, chunk_text="hidden", embedding=NEAR)
+            for i in range(2, 62)
+        ])
+        await session.commit()
+        hits = await semantic_search(session, "query", limit=1)
+        assert [hit["path"] for hit in hits] == ["middle.md"]
+
+    async with sessionmaker() as session:
+        page = await hybrid_search(session, "query", limit=1)
+        assert [hit.path for hit in page.rows] == ["middle.md"]
+        assert page.rows[0].semantic_rank == 1
+        assert (await session.execute(text("SHOW enable_indexscan"))).scalar() == "on"
+
+    async with sessionmaker() as session:
+        # An authorized filter that really has no in-scope matches stays empty.
+        assert await semantic_search(session, "query", folder="near", limit=1) == []
+    out = await tools.find_related_impl("middle.md", limit=1)
+    assert "far.md" in out and "near.md" not in out
+
+
 async def test_embedding_rows_are_plain_lists_on_pgvector_05(sessionmaker, seeded):
     from sqlalchemy import select
 

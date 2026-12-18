@@ -45,6 +45,20 @@ def test_incoming_href_preserves_label_anchor_and_wiki_alias(encoded):
     )
 
 
+def test_descendant_href_keeps_identity_when_root_has_the_same_relative_path():
+    old, source = "Area/Old.md", "Area/Source.md"
+    destination, sibling = "Area/Child/My Note.md", "Child/My Note.md"
+    before = build_vault_index([(old, 1), (sibling, 2)])
+    after = build_vault_index([(destination, 1), (sibling, 2)])
+    result, count = tools._rewrite_links_in_text(
+        "[Label](./Old.md#Part)", old, destination, source, before
+    )
+    assert count == 1
+    (link,) = extract_links(result)
+    assert resolve_target(link.target, source, after) == 1
+    assert result == "[Label](./Child/My%20Note.md#Part)"
+
+
 def test_encoded_selflink_uses_moved_source_location_for_output():
     body = "[self](./Target%20Space.md#Details%23A)\n"
     assert tools._rewrite_links_in_text(

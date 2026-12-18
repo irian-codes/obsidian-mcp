@@ -200,25 +200,48 @@ async def test_query_and_index_batches_share_reservations_then_reconcile(configu
         assert sent == [["éq"], ["abc", "def"]]
 
 
-async def test_multiple_slices_guard_the_actual_payload_and_stop_before_an_unfunded_post(
-    configured, monkeypatch
-):
+async def test_multiple_slices_must_fit_before_an_unusable_first_post(configured, monkeypatch):
     path = configured(4)
+    monkeypatch.setattr(embeddings.OpenAIProvider, "OPENAI_BATCH_LIMIT", 2)
+    provider = Mock(side_effect=AssertionError("partial work should never reach the provider"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        monkeypatch.setattr(embeddings, "_openai_client", lambda: client)
+        for _ in range(2):
+            with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
+                await embeddings.get_embeddings_batch(["aa", "é", "abc"], kind="document")
+    provider.assert_not_called()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM reservations").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_each_slice_still_reserves_its_own_attempt(configured, monkeypatch, concurrent):
+    path = configured(7)
     monkeypatch.setattr(embeddings.OpenAIProvider, "OPENAI_BATCH_LIMIT", 2)
     sent = []
 
     async def record(request):
         inputs = json.loads(request.content)["input"]
         sent.append(inputs)
-        assert _spent(path) == 4
-        return _response(inputs, _usage(2))
+        assert _spent(path) == (4 if len(sent) == 1 else 5)
+        if concurrent:
+            # Another worker reserves the balance before this response settles.
+            budget.BudgetLedger(path, "migration", 7).reserve(3)
+        return _response(inputs, _usage(len(inputs)))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(record)) as client:
         monkeypatch.setattr(embeddings, "_openai_client", lambda: client)
-        with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
-            await embeddings.get_embeddings_batch(["aa", "é", "abc"], kind="document")
-    assert sent == [["aa", "é"]]
-    assert _spent(path) == 2
+        texts = ["aa", "é", "abc"]
+        if concurrent:
+            for _ in range(2):
+                with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
+                    await embeddings.get_embeddings_batch(texts, kind="document")
+            assert sent == [texts[:2]]
+            assert _spent(path) == 5
+        else:
+            assert len(await embeddings.get_embeddings_batch(texts, kind="document")) == 3
+            assert sent == [texts[:2], texts[2:]]
+            assert _spent(path) == 3
 
 
 async def test_unavailable_ledger_or_changed_model_cannot_post(configured, monkeypatch):

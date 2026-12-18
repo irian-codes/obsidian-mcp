@@ -69,6 +69,7 @@ from src.models.db import UsageLog
 from src.services import concurrency, empty_folders, rate_limits, refusals, security_events, timing
 from src.services.tool_outcomes import BodyOutcome, body_refusal as _body_refusal
 from src.services.embeddings import (
+    eligible_vector_rows,
     embedding_excluded,
     rechunk_pending_count,
     section_of,
@@ -5230,6 +5231,7 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
             await session.execute(text("SET LOCAL enable_indexscan = off"))
             rows = (await session.execute(stmt)).all()
             exact_fallback = True
+        rows, exact_fallback = await eligible_vector_rows(session, stmt, rows, exact_fallback)
         timing.record("exact_fallback", exact_fallback)
         timing.add_ms("db_ms", time.monotonic() - vector_start)
 
@@ -5238,7 +5240,7 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
         # Re-sort by the selected full-precision `distance` **before** the
         # dedupe, so the nearest chunk per note and the presented order are
         # both full precision.
-        rows = sorted((r for r in rows if not embedding_excluded(r.file_path)), key=lambda r: r.distance)
+        rows = sorted(rows, key=lambda r: r.distance)
         # The owner-scoped transition count, in the vector query's snapshot.
         pending = await rechunk_pending_count(session, uid)
 
@@ -6056,6 +6058,11 @@ def _rewrite_links_in_text(
         output_path = output_source_path or source_path
         source_dir = PurePosixPath(output_path).parent.as_posix()
         relative_target = posixpath.relpath(to_rel, source_dir)
+        # An unprefixed slash path tries the vault root first. Make a
+        # descendant of a nested source explicitly relative so the index
+        # cannot bind a root-level namesake after the move.
+        if source_dir != "." and "/" in relative_target and not relative_target.startswith("../"):
+            relative_target = "./" + relative_target
         # Encode the filesystem path, including literal percent signs, so the
         # Markdown href stays valid and one URL decode names the same note.
         encoded_target = quote(relative_target, safe="/")
@@ -9903,7 +9910,19 @@ def _move_error_text(exc: BaseException) -> str:
 def _move_peer_bytes(target, cap_bytes: int, expected: bytes | None) -> bytes:
     """Recheck the other anchored note after planning and root confirmation."""
     try:
+        if expected is not None:
+            # Matching bytes on a renamed parent do not prove the task is at
+            # the requested path. Check identity without following symlinks or
+            # using a fresh descriptor for any mutation.
+            parent = vault_fs.open_dir_beneath(target.root_fd, target.parent_rel)
+            try:
+                if not os.path.samestat(os.fstat(parent), os.fstat(target.parent_fd)):
+                    raise _MoveCheckFailed("changed")
+            finally:
+                os.close(parent)
         data = read_bytes_at(target, max_bytes=cap_bytes, label=target.rel)
+    except _MoveCheckFailed:
+        raise
     except FileNotFoundError:
         raise _MoveCheckFailed("changed") from None
     except Exception as exc:  # noqa: BLE001 - EACCES, ELOOP, not regular, over the cap
@@ -10096,6 +10115,8 @@ def _move_incomplete(
     if settings.write_precondition_required:
         if reason == "destination_changed":
             dest = "changed or disappeared since it was checked. The moved task is unverified"
+        if dest_published and reason in ("destination_changed", "destination_unverified"):
+            dest = f"this call inserted the task at line {dest_line}. The destination {dest}"
         complete = _STRICT_MOVE_RECOVERY
     elif to_hash_supplied and dest_published:
         complete += (" (omit to_expected_hash, or pass the destination's fresh content_hash: "
@@ -10107,7 +10128,10 @@ def _move_incomplete(
         f"complete with: {complete}",
     ]
     if dest_published and dest_hash is not None:
-        lines.append(f"destination content_hash: {dest_hash}")
+        label = "destination content_hash"
+        if settings.write_precondition_required:
+            label += " at insertion"
+        lines.append(f"{label}: {dest_hash}")
     lines.append(_index_line("destination", dest_refresh))
     timing.record("move_outcome", f"incomplete:{reason}")
     return BodyOutcome(

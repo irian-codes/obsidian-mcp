@@ -741,6 +741,11 @@ cannot all be rewritten without one replacement destroying another's span,
 the whole move SHALL be refused before any rename or write, naming that
 source, rather than published as a set of successful rewrites.
 
+#### Scenario: An encoded descendant Markdown link has a root namesake
+
+- **WHEN** a rewrite in `Area/Source.md` points to `Area/Child/My Note.md` and `Child/My Note.md` also exists
+- **THEN** the generated href SHALL be `./Child/My%20Note.md` before its existing anchor and SHALL resolve to the intended descendant
+
 #### Scenario: Default leaves source-note bodies untouched
 
 - **WHEN** the client calls `move_note(from_path, to_path)` without

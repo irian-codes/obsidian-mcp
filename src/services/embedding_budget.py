@@ -140,7 +140,7 @@ class BudgetLedger:
     mode: BudgetMode
     limit: int
 
-    def reserve(self, upper_tokens: int) -> str:
+    def reserve(self, upper_tokens: int, *, following_tokens: int = 0) -> str:
         # Even an empty input is charged at least one token if its outcome is
         # uncertain. The byte bound covers any nonempty text sent to this model.
         upper_tokens = max(1, upper_tokens)
@@ -160,14 +160,14 @@ class BudgetLedger:
                 "SELECT spent, warned FROM periods WHERE period=?", (period,)
             ).fetchone()
             spent, warned = row if row is not None else (0, 0)
-            if upper_tokens > self.limit - spent:
+            if upper_tokens + max(0, following_tokens) > self.limit - spent:
                 renewal = (
                     " It renews Monday at midnight in Europe/Madrid."
                     if self.mode == "weekly" else ""
                 )
                 raise EmbeddingBudgetError(
                     f"OpenAI embedding paused. The {self.mode} budget cannot cover the next "
-                    f"attempt.{renewal} Keyword search is available."
+                    f"operation.{renewal} Keyword search is available."
                 )
 
             spent += upper_tokens

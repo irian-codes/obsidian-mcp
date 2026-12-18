@@ -390,6 +390,16 @@ conservative charge. In-flight attempts belong to the week in which they
 were reserved. A warning logs once per week when reservations and recorded
 spend first reach half of the allowance.
 
+A note that needs multiple batches must fit as a whole before the first
+request. The ledger checks the remaining inputs on each attempt and reserves
+the current slice only. Concurrent spending can still interrupt the note.
+A later pass repeats the whole-note check before purchasing any slices.
+
+The indexer verifies the path and content hash on its second metadata read
+before constructing provider input. A move or edit already visible there
+defers that note. A later change may still race an outbound request. The
+conditional database update protects certification even after provider I/O.
+
 When a request's reservation will not fit, the app pauses that embedding
 attempt. Semantic search explains the refusal. Hybrid search reports
 `embedding_budget_paused` and uses keywords alone. Editing remains available.

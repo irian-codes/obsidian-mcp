@@ -442,6 +442,26 @@ async def test_a_matching_fingerprint_certifies_normally(monkeypatch, two_chunks
 
 
 @pytest.mark.asyncio
+async def test_stale_metadata_is_rejected_before_provider_io(monkeypatch, two_chunks):
+    session = _Session(fingerprint=embedding_fingerprint())
+    note = _Note()
+    note.file_path = "Private/Moved.md"
+    monkeypatch.setattr(embeddings.settings, "embedding_exclude_patterns", ["Private/*"])
+    calls = []
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("A moved note reached the provider")
+
+    monkeypatch.setattr(embeddings, "get_embeddings_batch", forbidden)
+    with pytest.raises(StaleCertification):
+        await embeddings.embed_note(
+            session, note, CONTENT, certified_hash="h-new", certified_path="Projects/Big.md",
+            on_provider_call=calls.append,
+        )
+    assert calls == [] and not session.added and not session.vector_deletes
+
+
+@pytest.mark.asyncio
 async def test_a_stale_certification_still_raises_through_the_new_return(
     monkeypatch, two_chunks
 ):

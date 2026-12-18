@@ -3,6 +3,20 @@
 ## Purpose
 How the server turns text into vectors: a pluggable provider (Ollama, an OpenAI-compatible endpoint, or a native Text Embeddings Inference server) selected by configuration, its transport and batching, the stored embedding fingerprint that refuses a startup whose model, dimensions or chunking parameters differ from the stored vectors', and (#355, #367) the query/document `kind` every embedding call declares, the query-only `EMBEDDING_QUERY_INSTRUCTION` that stays outside the stored fingerprint, the logged but never-compared retrieval fingerprint, and the per-note chunking version that re-selects notes instead of refusing startup.
 ## Requirements
+### Requirement: Opt-in shared OpenAI allowance
+
+For a configured standard OpenAI small embedding allowance, each attempt SHALL reserve its maximum input cost in the active shared ledger before transmission. Without verifiable enrollment or capacity the request SHALL be refused locally. Only consistent returned usage SHALL reduce a reservation. The weekly mode SHALL renew at Monday midnight in Europe/Madrid without rollover. Switching to weekly SHALL permanently retire migration spending.
+
+#### Scenario: A document exceeds the remaining allowance
+
+- **WHEN** its first batch fits but the combined bound for outstanding inputs exceeds the available allowance
+- **THEN** the provider SHALL receive no initial batch and indexing SHALL suspend paid requests for that pass
+
+#### Scenario: The second metadata read reveals a move
+
+- **WHEN** the current path or hash differs from the verified input before preparing the embedding request
+- **THEN** that attempt SHALL submit no content to the provider and SHALL NOT certify any vectors
+
 ### Requirement: Configurable embedding provider selection
 
 The system SHALL support selecting the embedding backend via the `EMBEDDING_PROVIDER` environment variable, with valid values `ollama`, `openai` and `tei`. The default value SHALL be `ollama` so existing deployments continue working without configuration changes.

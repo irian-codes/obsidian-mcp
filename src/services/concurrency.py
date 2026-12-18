@@ -35,17 +35,33 @@ from src.services.pool_budget import CLASS_CONNECTIONS, budget_terms
 
 # Bump whenever TOOL_CLASSES changes shape: it is part of the epoch, so rows
 # and counters from a different classification never mix in one window.
-CLASS_MAPPING_VERSION = 5
+# 3: `list_tasks` added to `scan` (#350).
+# 4: `get_changes` added to `scan` (#351).
+# 5: hybrid_search added to embedding (#354).
+# 6: complete_task, update_task, add_task added to write; task_agenda to scan (#428).
+# 7: move_task added to write (#430).
+# 8: empty folder deletion and opt-in native file tools.
+CLASS_MAPPING_VERSION = 8
 
 TOOL_CLASSES = {
-    "semantic_search": "embedding",
+    # `hybrid_search` makes the same provider round trip as `semantic_search`,
+    # so the two share the `embedding` slot (#354, design D5).
+    **dict.fromkeys(("semantic_search", "hybrid_search"), "embedding"),
     "find_related": "vector",
     **dict.fromkeys(("create_note", "edit_note", "move_note", "delete_note",
                      "set_frontmatter", "write_file", "delete_file",
-                     "import_from_url", "import_chatgpt_image",
-                     "delete_empty_folder_tree"), "write"),
+                     "import_from_url", "delete_empty_folder_tree", "import_chatgpt_image",
+                     # #428: the three task write tools publish a note through
+                     # the same envelope as `edit_note` (mapping version 6).
+                     "complete_task", "update_task", "add_task",
+                     # #430: two publications, one write slot held through
+                     # both (mapping version 7).
+                     "move_task"), "write"),
     **dict.fromkeys(("keyword_search", "list_notes", "get_tags",
-                     "get_neighborhood", "find_orphans", "list_files"), "scan"),
+                     "get_neighborhood", "find_orphans", "list_files",
+                     "list_tasks", "get_changes",
+                     # #428: one snapshot of `note_tasks`, like `list_tasks`.
+                     "task_agenda"), "scan"),
     **dict.fromkeys(("read_note", "read_file", "get_recent", "get_vault_guide",
                      "get_backlinks", "get_links", "request_upload",
                      "check_upload", "request_download", "inspect_chatgpt_file"), "light"),

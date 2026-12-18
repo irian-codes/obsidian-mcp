@@ -243,7 +243,18 @@ async def test_flags_schema_metadata_and_safe_validation(monkeypatch, probe_enab
     listed = {tool.name: tool for tool in await module.mcp.list_tools()}
     assert ("import_chatgpt_image" in listed) is import_enabled
     assert ("inspect_chatgpt_file" in listed) is probe_enabled
-    assert len(listed) == 26 + probe_enabled + import_enabled
+    assert len(listed) == 34 + probe_enabled + import_enabled
+    assert all(t.title and t.annotations for t in listed.values())
+    principal = module.current_principal.set(("oauth", "read-grant"))
+    permission = module.current_permission.set("read")
+    try:
+        visible = {tool.name for tool in await module.mcp.list_tools()}
+        assert len(visible) == 20 + probe_enabled
+        assert ("inspect_chatgpt_file" in visible) is probe_enabled
+        assert not visible.intersection({"delete_empty_folder_tree", "import_chatgpt_image"})
+    finally:
+        module.current_permission.reset(permission)
+        module.current_principal.reset(principal)
     assert bool(installed) is (probe_enabled or import_enabled)
     if import_enabled:
         tool = listed["import_chatgpt_image"]

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import re
 from collections import Counter
 from contextlib import asynccontextmanager, contextmanager
@@ -41,6 +42,7 @@ from src.services import concurrency, quotas, rate_limits, transfer, vault_overl
 from src.services import embeddings as embeddings_service
 from src.services.pool_budget import CLASS_CONNECTIONS, POOL_OVERFLOW, POOL_SIZE
 from src.services.usage_stats import PRE_BODY_REFUSAL_BINDS, pre_body_refusal_sql
+from src.vault_guide_config import VaultGuideConfig
 
 pytestmark = [_harness.requires_pgvector, pytest.mark.asyncio(loop_scope='module')]
 
@@ -100,6 +102,8 @@ async def env(engine, monkeypatch, tmp_path):
     (root / 'b.md').write_text('---\nstatus: open\n---\n# B\n\nquartzite body\n')
     (root / 'lonely.md').write_text('# Lonely\n')
     (root / 'f.bin').write_bytes(b'\x00\x01binary')
+    (root / 'empty').mkdir()
+    monkeypatch.setattr(settings, 'vault_guide_config', VaultGuideConfig(base={'files': ['a.md']}))
     async with maker() as session:
         await session.execute(text(
             'TRUNCATE users, api_keys, quota_counters, usage_logs, notes_metadata, '
@@ -136,14 +140,14 @@ async def env(engine, monkeypatch, tmp_path):
         monkeypatch.setattr(module, 'async_session', maker)
     monkeypatch.setattr(embeddings_service, 'async_session', maker, raising=False)
 
-    async def fake_embedding(_text):
+    async def fake_embedding(_text, **_kw):
         return list(UNIT)
     monkeypatch.setattr(embeddings_service, 'get_embedding', fake_embedding)
 
     @asynccontextmanager
     async def fetched(*args, **kwargs):
         async def chunks():
-            yield b'imported bytes'
+            yield PNG
         yield SimpleNamespace(chunks=chunks(), final_url='https://fixture.example/source')
     monkeypatch.setattr(transfer, 'fetch_url_guarded', fetched)
     monkeypatch.setattr(settings, '_public_origin_explicit', True)
@@ -188,6 +192,8 @@ def _upload_id(text_):
 
 # (registered tool name, impl, args) in an order where each call's fixture
 # exists: create → edit → frontmatter → move → delete, and so on.
+PNG = b'\x89PNG\r\n\x1a\n' + b'synthetic payload'
+NATIVE = {'file_id': 'fixture', 'download_url': 'https://fixture.example/source'}
 CALLS = [
     ('keyword_search', 'search_notes_impl', lambda s: (('quartzite',), {'limit': 5})),
     ('semantic_search', 'semantic_search_impl', lambda s: (('anything',), {'limit': 5})),
@@ -201,7 +207,20 @@ CALLS = [
     ('get_neighborhood', 'get_neighborhood_impl', lambda s: (('a.md',), {})),
     ('find_related', 'find_related_impl', lambda s: (('a.md',), {})),
     ('find_orphans', 'find_orphans_impl', lambda s: ((), {})),
+    ('list_tasks', 'list_tasks_impl', lambda s: ((), {})),  # #350
+    ('get_changes', 'get_changes_impl', lambda s: (('ev:0',), {})),  # #351
+    ('hybrid_search', 'hybrid_search_impl', lambda s: (('quartzite',), {'limit': 5})),  # #354
     ('create_note', 'create_note_impl', lambda s: (('new.md', 'first\n'), {})),
+    # #428: the task tools, on the note `create_note` just wrote; each write
+    # takes the id the previous call's response returned.
+    ('add_task', 'add_task_impl', lambda s: (('new.md', 'water plants'), {})),
+    ('complete_task', 'complete_task_impl', lambda s: (('new.md', _task_id(s['add_task'])), {})),
+    ('update_task', 'update_task_impl',
+     lambda s: (('new.md', _task_id(s['complete_task'])), {'priority': 'high'})),
+    # #430: move the task just updated into `a.md` (two publications).
+    ('move_task', 'move_task_impl',
+     lambda s: (('new.md', _task_id(s['update_task']), 'a.md'), {})),
+    ('task_agenda', 'task_agenda_impl', lambda s: ((), {})),
     ('edit_note', 'edit_note_impl', lambda s: (('new.md', 'second\n'), {})),
     ('set_frontmatter', 'set_frontmatter_impl',
      lambda s: (('new.md',), {'updates': {'status': 'done'}})),
@@ -217,10 +236,21 @@ CALLS = [
     ('request_download', 'request_download_impl', lambda s: (('f.bin',), {})),
     ('import_from_url', 'import_from_url_impl',
      lambda s: (('https://fixture.example/source', 'import.bin'), {})),
+    ('inspect_chatgpt_file', 'inspect_chatgpt_file_impl', lambda s: ((NATIVE,), {})),
+    ('import_chatgpt_image', 'import_chatgpt_image_impl',
+     lambda s: ((NATIVE, 'native.png', hashlib.sha256(PNG).hexdigest()), {})),
+    ('delete_empty_folder_tree', 'delete_empty_folder_tree_impl', lambda s: (('empty',), {})),
 ]
 
 
-def test_the_call_table_covers_every_registered_tool():
+def _task_id(response: str) -> str:
+    """The `id:` line of a task write's response (#428)."""
+    match = re.search(r"^id: (\S+)$", response, re.M)
+    assert match, response
+    return match.group(1)
+
+
+async def test_the_call_table_covers_every_registered_tool():
     assert {name for name, _, _ in CALLS} == set(concurrency.TOOL_CLASSES)
     for name, impl, _ in CALLS:
         assert getattr(tools, impl).__tracked_tool__ == name
@@ -242,6 +272,8 @@ async def test_every_registered_tool_stays_within_its_class_multiplier(env):
                 over.append(f'{name} (class {cls}): per-task peak {task_peak}, '
                             f'engine peak {env.meter.peak} > {CLASS_CONNECTIONS[cls]}')
     assert not over, 'stop and report (#188 D2): ' + '; '.join(over)
+    assert (env.root / 'native.png').read_bytes() == PNG, outputs['import_chatgpt_image']
+    assert not (env.root / 'empty').exists(), outputs['delete_empty_folder_tree']
 
     # Every call ran its body: none of these rows is a pre-body refusal, so the
     # peaks above measured real tool work, not an early gate.
@@ -258,3 +290,72 @@ async def test_every_registered_tool_stays_within_its_class_multiplier(env):
     assert not refused, f'pre-body refusals instead of real work: {refused}; {outputs}'
     # Every class was actually exercised with at least one real checkout.
     assert all(peak >= 1 for _, peak, _ in measured.values()), measured
+
+
+async def test_hybrid_search_holds_no_connection_during_the_provider_call(env, monkeypatch):
+    """#354 D2: the query is embedded before the transaction opens, so a slow
+    provider holds no pooled connection; the call's peak stays one."""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_embedding(_text, **_kw):
+        started.set()
+        await release.wait()
+        return list(UNIT)
+
+    monkeypatch.setattr(embeddings_service, 'get_embedding', slow_embedding)
+    with identity(env):
+        env.meter.reset()
+        task = asyncio.create_task(tools.hybrid_search_impl('quartzite', limit=5))
+        await asyncio.wait_for(started.wait(), 10)
+        await asyncio.sleep(0.5)  # the provider is "slow": nothing may be checked out
+        assert env.meter.active == 0, 'a connection is held during the provider call'
+        release.set()
+        out = await asyncio.wait_for(task, 10)
+    assert 'arms: both' in out, out
+    assert max(env.meter.task_peaks.values(), default=0) <= 1
+    assert env.meter.peak <= CLASS_CONNECTIONS['embedding'] == 1
+
+
+@pytest.fixture
+def slow_reranker(monkeypatch):
+    """#367: a fake reranker that sleeps 1 s before answering, enabled."""
+    from src.services import rerank
+    from tests.fixtures.fake_reranker import FakeReranker
+
+    server = FakeReranker().start()
+    server.mode = 'sleep:1000'
+    monkeypatch.setattr(settings, 'rerank_url', server.url)
+    monkeypatch.setattr(settings, 'rerank_timeout_ms', 5000)
+    monkeypatch.setattr(rerank, '_client', None)
+    rerank._reset_state_for_tests()
+    rerank._set_enabled()
+    yield server
+    rerank._reset_state_for_tests()
+    server.stop()
+
+
+@pytest.mark.parametrize('impl', ['semantic_search_impl', 'hybrid_search_impl'])
+async def test_a_rerank_call_holds_no_connection_during_the_exchange(env, slow_reranker, impl):
+    """#367 D11: the session closes before the rerank request is sent, so a
+    reranker that takes a second holds no pooled connection; the per-tool
+    peak stays one and the class is unchanged."""
+    from src.services import rerank
+
+    with identity(env):
+        env.meter.reset()
+        task = asyncio.create_task(getattr(tools, impl)('quartzite', limit=5, rerank=True))
+        for _ in range(200):
+            if slow_reranker.requests:
+                break
+            await asyncio.sleep(0.01)
+        assert slow_reranker.requests, 'the rerank request was sent'
+        for _ in range(5):   # sampled through the reranker's sleep
+            assert env.meter.active == 0, 'a connection is held during the rerank exchange'
+            await asyncio.sleep(0.15)
+        out = await asyncio.wait_for(task, 10)
+    await rerank.close_rerank_client()
+    assert 'reranked: true (candidates: ' in out, out
+    assert max(env.meter.task_peaks.values(), default=0) <= 1
+    assert env.meter.peak <= CLASS_CONNECTIONS['embedding'] == 1
+    assert concurrency.TOOL_CLASSES['semantic_search'] == 'embedding'
+    assert concurrency.TOOL_CLASSES['hybrid_search'] == 'embedding'

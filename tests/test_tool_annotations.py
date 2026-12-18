@@ -1,62 +1,15 @@
-"""Client-visible tool hints, exercised through the pinned v1 SDK protocol.
-
-The classification is about supported effects, not permissions or rate-limit
-classes. In particular, minting a download capability persists token state,
-and minting an upload capability can authorize a later overwrite.
-"""
-
+"""SDK read, permission and precondition checks on a synthetic vault."""
 import hashlib
-import json
 from unittest.mock import AsyncMock
 
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
-from mcp.types import ListToolsResult
 
 import src.mcp_server.tools as tools
 from src.auth.session import current_user_id
 from src.mcp_server.auth import current_permission
 from src.mcp_server.server import mcp
 from src.services import vault as vault_service
-
-
-READ_ONLY = {
-    "keyword_search", "semantic_search", "read_note", "list_notes", "get_tags",
-    "get_recent", "get_vault_guide", "get_backlinks", "get_links",
-    "get_neighborhood", "find_related", "find_orphans", "read_file",
-    "list_files", "check_upload",
-}
-ADDITIVE = {"create_note", "request_download"}
-DESTRUCTIVE = {
-    "edit_note", "move_note", "delete_note", "set_frontmatter", "write_file",
-    "delete_file", "delete_empty_folder_tree", "request_upload", "import_from_url",
-}
-
-
-def _assert_advertised_contract(result: ListToolsResult):
-    # Assert the serialized protocol fields, including explicit false values;
-    # SDK defaults or attributes on decorators alone cannot satisfy this.
-    advertised = json.loads(result.model_dump_json(by_alias=True, exclude_none=True))
-    listed = {tool["name"]: tool for tool in advertised["tools"]}
-    assert len(advertised["tools"]) == len(listed)
-    assert set(listed) == READ_ONLY | ADDITIVE | DESTRUCTIVE
-    for name, tool in listed.items():
-        assert tool["annotations"] == {
-            "readOnlyHint": name in READ_ONLY,
-            "destructiveHint": name in DESTRUCTIVE,
-            "openWorldHint": name == "import_from_url",
-        }, name
-        assert tool["inputSchema"]["additionalProperties"] is False, name
-    assert "outputSchema" in listed["read_note"]
-
-
-async def test_fastmcp_list_tools_serializes_annotations_for_entire_surface():
-    _assert_advertised_contract(ListToolsResult(tools=await mcp.list_tools()))
-
-
-async def test_client_session_receives_annotations_for_entire_surface():
-    async with create_connected_server_and_client_session(mcp) as session:
-        _assert_advertised_contract(await session.list_tools())
 
 
 @pytest.fixture

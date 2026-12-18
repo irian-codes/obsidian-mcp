@@ -66,10 +66,9 @@ def test_the_statx_struct_matches_the_kernels():
 
 def test_statx_is_reached_through_the_glibc_wrapper_unlike_openat2():
     """D24's raw-syscall reasoning is about `openat2` and does not carry over:
-    glibc exports `statx` and exports no `openat2` at any version."""
+    glibc exports `statx`, while `openat2` is reached by raw syscall whether or
+    not this glibc exports a wrapper (a newer one does)."""
     assert vault_fs._statx_fn() is not None
-    with pytest.raises(AttributeError):
-        ctypes.CDLL(None).openat2
 
 
 def test_two_real_mounts_are_told_apart():
@@ -667,14 +666,25 @@ def test_the_mount_identity_probe_creates_nothing(vault, monkeypatch):
     assert sorted(p.name for p in vault.iterdir()) == before
 
 
+@pytest.fixture
+def main_module():
+    """`src.main`, imported during fixture setup rather than in a test body.
+
+    Its first import runs `configure_logging()`, which removes every root
+    handler, including the one `caplog` captures through. Importing here, before
+    the call phase installs that handler, keeps the test independent of whether
+    an earlier test already imported the module (#453)."""
+    import src.main
+
+    return src.main
+
+
 def test_a_kernel_without_the_mount_id_bit_warns_and_keeps_serving(
-    vault, monkeypatch, caplog
+    vault, monkeypatch, caplog, main_module
 ):
     """The decision, asserted: `STATX_MNT_ID` is a transfer-write minimum, not
     a server floor. Exiting would trade a transfer-only capability for a
     whole-server outage — the false-positive direction."""
-    import src.main as main_module
-
     _statx_without_the_mnt_id_bit(monkeypatch)
     vault_fs.reset_mount_identity_state()
     try:

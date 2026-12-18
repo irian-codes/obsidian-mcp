@@ -47,6 +47,20 @@ from src.mcp_server.auth import current_permission  # noqa: E402
 from src.services import refusals  # noqa: E402
 from src.services import vault as vault_service  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _no_keyword_generation(monkeypatch):
+    """The fake sessions here are scripted by statement order. `move_note`'s
+    metadata transaction now opens with the index generation lock and the
+    keyword fingerprint re-read (#344, D6); both are pinned against a real
+    PostgreSQL in `tests/integration/test_keyword_ranking_pg.py`, so stand
+    them down here."""
+
+    async def _noop(_session):
+        return None
+
+    monkeypatch.setattr(tools, "_enter_keyword_generation", _noop)
+
 pytestmark = pytest.mark.asyncio
 
 
@@ -75,6 +89,13 @@ def vault(monkeypatch, tmp_path):
     monkeypatch.setattr(tools.settings, "vault_path", str(tmp_path))
     monkeypatch.setattr(vault_service.settings, "vault_path", str(tmp_path))
     monkeypatch.setattr(tools.settings, "write_precondition_required", False)
+    # The task tools (#428) read their settings first; stand it in.
+    from src.services import task_settings
+
+    async def task_defaults(_uid):
+        return task_settings.defaults()
+
+    monkeypatch.setattr(tools, "_effective_task_settings", task_defaults)
     vault_service.clear_user_vault_cache()
     return tmp_path
 
@@ -596,6 +617,9 @@ def _fake_session(*result_rows):
         def scalar_one_or_none(self):
             return self._rows[0] if self._rows else None
 
+        def first(self):
+            return self._rows[0] if self._rows else None
+
     class FakeSession:
         async def __aenter__(self):
             return self
@@ -695,6 +719,40 @@ SELF_LINKING = b"See [[Old]] for the rest.\n"
 BACKLINK = b"Read [[Old]] first.\n"
 
 
+@pytest.mark.parametrize("after_preflight", [False, True])
+async def test_guarded_move_uses_current_backlink_and_never_replays_a_conflict(
+    vault, monkeypatch, after_preflight
+):
+    seed(vault, "Old.md", b"body\n")
+    seed(vault, "src.md", BACKLINK)
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    monkeypatch.setattr(tools, "async_session", _rewrite_session(vault))
+    expected_hash = digest(vault, "Old.md")
+    concurrent = BACKLINK + b"An independent edit.\n"
+    original = tools.move_file_no_clobber
+
+    def rename(*args, **kwargs):
+        permit = original(*args, **kwargs)
+        if after_preflight:
+            (vault / "src.md").write_bytes(concurrent)
+        return permit
+
+    monkeypatch.setattr(tools, "move_file_no_clobber", rename)
+    if not after_preflight:
+        (vault / "src.md").write_bytes(concurrent)
+    out = await tools.move_note_impl(
+        "Old.md", "New.md", rewrite_links=True, expected_hash=expected_hash
+    )
+    assert not (vault / "Old.md").exists()
+    assert (vault / "New.md").read_bytes() == b"body\n"
+    if after_preflight:
+        assert "partial success" in out and "src.md" in out, out
+        assert (vault / "src.md").read_bytes() == concurrent
+    else:
+        assert "rewrote 1 link(s)" in out, out
+        assert (vault / "src.md").read_bytes() == concurrent.replace(b"[[Old]]", b"[[New]]")
+
+
 async def test_a_rewriting_move_reports_the_post_rewrite_destination(
     vault, monkeypatch
 ):
@@ -775,6 +833,45 @@ async def test_a_moved_note_rewrite_losing_the_conflict_reports_no_hash(
     assert "re-read" in out.lower()
     assert "Moved Old.md → New.md" in out
     assert (vault / "New.md").read_bytes() == b"a third writer\n"
+
+
+async def test_a_conflicting_self_rewrite_sentinel_is_line_safe_and_canonical(
+    vault, monkeypatch
+):
+    """#442 part A: the same race, into a folder reached through an alias whose
+    target's name holds U+2029. The sentinel carries the *canonical*
+    destination (`to_rel`, never the `to_path` the caller typed), escaped, as
+    the last line under both splitting rules, with neither `destination_path`
+    nor `nothing_written`."""
+    import os
+
+    folder = "new\u2029folder"
+    (vault / folder).mkdir()
+    os.symlink(folder, vault / "alias")
+    canonical = f"{folder}/B.md"
+    seed(vault, "Old.md", SELF_LINKING)
+    seed(vault, "src.md", BACKLINK)
+    monkeypatch.setattr(tools, "async_session", _rewrite_session(vault))
+    real = tools.write_file_at
+
+    def wrapper(target, content, **kwargs):
+        if target.rel == canonical:
+            (vault / canonical).write_bytes(b"a third writer\n")
+        return real(target, content, **kwargs)
+
+    monkeypatch.setattr(tools, "write_file_at", wrapper)
+
+    out = await tools.move_note_impl("Old.md", "alias/B.md", rewrite_links=True)
+
+    text = str(out)
+    by_lf, by_lines = text.split("\n")[-1], text.splitlines()[-1]
+    assert by_lf == by_lines and by_lf.startswith(f"{refusals.SENTINEL} ")
+    assert "\\u2029" in by_lf and "\u2029" not in by_lf
+    payload = json.loads(by_lf[len(refusals.SENTINEL) + 1:])
+    assert payload["code"] == refusals.CONCURRENT_WRITE
+    assert payload["path"] == canonical
+    assert "destination_path" not in payload and "nothing_written" not in payload
+    assert (vault / canonical).read_bytes() == b"a third writer\n"
 
 
 async def test_a_backlink_sources_failure_does_not_change_the_reported_hash(
@@ -945,6 +1042,14 @@ async def _call_without_hash(tool, path):
         return await tools.set_frontmatter_impl(path, updates={"a": 1})
     if tool == "delete_note":
         return await tools.delete_note_impl(path)
+    if tool == "complete_task":
+        return await tools.complete_task_impl(path, "0123456789ab")
+    if tool == "update_task":
+        return await tools.update_task_impl(path, "0123456789ab", due="today")
+    if tool == "add_task":
+        return await tools.add_task_impl(path, "a task")
+    if tool == "move_task":
+        return await tools.move_task_impl(path, "0123456789ab", "elsewhere.md")
     return await tools.move_note_impl(path, "elsewhere.md")
 
 
@@ -961,6 +1066,16 @@ async def _call_with_hash(tool, path, value):
         )
     if tool == "delete_note":
         return await tools.delete_note_impl(path, expected_hash=value)
+    if tool == "complete_task":
+        return await tools.complete_task_impl(path, "0123456789ab", expected_hash=value)
+    if tool == "update_task":
+        return await tools.update_task_impl(
+            path, "0123456789ab", due="today", expected_hash=value
+        )
+    if tool == "add_task":
+        return await tools.add_task_impl(path, "a task", expected_hash=value)
+    if tool == "move_task":
+        return await tools.move_task_impl(path, "0123456789ab", "elsewhere.md", expected_hash=value)
     return await tools.move_note_impl(path, "elsewhere.md", expected_hash=value)
 
 
@@ -970,6 +1085,11 @@ SLICE_B_TOOLS = [
     "set_frontmatter",
     "delete_note",
     "move_note",
+    # #428: the task write tools run the same ladder at the same position.
+    "complete_task",
+    "update_task",
+    "add_task",
+    "move_task",  # #430: both notes' ladders, at the same position
 ]
 
 

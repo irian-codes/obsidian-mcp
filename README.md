@@ -735,8 +735,9 @@ or the base64 header. Do not hash the returned text yourself.
 
 A stale token refuses the operation before mutation, with a final
 `MCP-REFUSAL` JSON line naming `stale_precondition` and the current hash.
-Re-read and reconsider the edit before retrying. Moves bind the source
-note only; moves and deletes still allow an in-place edit after their
+In required mode, stop and report a conflict or uncertain result. Check
+the current files without repeating the write. A note move binds only its
+source. Moves and deletes still allow an in-place edit after their
 preflight comparison. Overwrites retain their separate in-call byte check.
 Successful publishing writes report a new hash when available.
 
@@ -748,7 +749,10 @@ as `no_incumbent`. Files above their read cap cannot be guarded.
 In required mode, read the note before any task write. Pass its whole-note
 `content_hash` as `expected_hash`, even for a bare task id or `add_task`.
 For a cross-note `move_task`, also pass the destination's hash as
-`to_expected_hash`. A suffixed id requires a source hash in every mode.
+`to_expected_hash`. The server rechecks both notes before each write.
+If the destination was written and the source changed, the task can be in
+both notes. Report the partial move and wait for a decision. A suffixed id
+requires a source hash in every mode.
 
 ### File transfer
 `write_file` needs bytes the agent already has. The standard transfer
@@ -2288,7 +2292,7 @@ reason.
 | `OPENAI_EMBEDDING_BUDGET_DB`, `OPENAI_EMBEDDING_BUDGET_MODE`, `OPENAI_EMBEDDING_BUDGET_USD` | unset | Optional [shared embedding allowance](docs/architecture/indexing-and-embeddings.md#shared-openai-embedding-spend-limit). Set the absolute path, mode (`migration` or `weekly`) and amount together. Covers indexing and queries on the standard OpenAI small model. Keyword search and edits remain available when it pauses. |
 | `CHUNK_SIZE` | `512` | Approx tokens per chunk (4-char heuristic) |
 | `CHUNK_OVERLAP` | `0` | Token overlap between chunks |
-| `EMBEDDING_EXCLUDE_PATTERNS` | `["*.excalidraw.md","Excalidraw/*"]` | Globs skipped by the embedder. Excluded files stay keyword-searchable. |
+| `EMBEDDING_EXCLUDE_PATTERNS` | `["*.excalidraw.md","Excalidraw/*"]` | Globs excluded from embedding and vector results. Files remain keyword-searchable. |
 | `MCP_AUTH_FAILURE_LIMIT` | `60` | Failed `/mcp` authentications one client address may make per window before a 429. Checked before the credential lookup, so a refused probe costs no query. Null disables. See [Rate limits](#rate-limits). |
 | `MCP_AUTH_FAILURE_WINDOW_SECONDS` | `300` | The window that budget is counted over. |
 | `MCP_AUTH_FAILURE_TABLE_SIZE` | `4096` | Counter slots in the fixed-size, per-process-salted address table. Memory is O(size); collisions only make the control stricter. |

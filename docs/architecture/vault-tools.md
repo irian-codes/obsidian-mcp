@@ -712,12 +712,12 @@ Every refusal is the shared shape from `src/services/refusals.py`: the tool's pr
 
 | code | carries | the remedy its prose states |
 | --- | --- | --- |
-| `stale_precondition` | `path`, `current_hash`, `nothing_written` | re-read, recompute from the current bytes, resend; the named hash is resendable if nothing else changes |
-| `concurrent_write` | `path`, `nothing_written` (**absent** after a rename) | the file changed *during* the call, so no pre-call hash can be valid: re-read and retry |
+| `stale_precondition` | `path`, `current_hash`, `nothing_written` | in required mode stop and report the conflict. In optional mode read and recompute first |
+| `concurrent_write` | `path`, `nothing_written` (**absent** after a rename) | the file changed *during* the call. Stop and report the conflict before any recovery |
 | `no_incumbent` | `path`, `nothing_written` | there is nothing to guard here — **call again without `expected_hash`** |
 | `malformed_precondition` | `path`, `nothing_written` | the canonical form is `sha256:<64 lowercase hex>`, and where a valid one comes from |
 | `precondition_unavailable` | `path`, `cap_name`, `cap_bytes`, `nothing_written` | the cap and its value; raising it is an operator action, and the transfer download route is the way to fetch the bytes |
-| `precondition_required` | `path`, `nothing_written`, `current_hash` **only where the tool had already read the incumbent** | this deployment requires a precondition; resend with `expected_hash` |
+| `precondition_required` | `path`, `nothing_written`, `current_hash` **only where the tool had already read the incumbent** | read the whole-file hash for `expected_hash` or the task destination’s `to_expected_hash` |
 
 `concurrent_write`'s prose is **unchanged** — `File changed while editing: <name>` — with the sentinel appended. Every existing `in` / `startswith` assertion still holds; that is the additive rule, and it is what lets the two windows differ by code rather than by prose shape. A refusal carries **no note content**: no excerpt, no diff, no length. `path` is bounded as every other path-bearing message is.
 
@@ -2592,14 +2592,24 @@ told apart from other `OSError`s by type, is a nothing-written `io_failure`
 at the destination (row 6a) and the partial reason `permissions_not_applied`
 at the source (row 14a, not retried, completed by `resume=true`).
 
+**Required hashes.** A cross-note move checks both whole files after planning
+and again before source removal. The latter check compares the destination
+against the newly published bytes, or the original bytes on a resume. A
+failed check before either publication leaves both notes untouched by this
+call. A change after publication can leave two copies. These checks cannot
+make writes to two files atomic.
+
 **Partial outcomes (D11).** Every stop after the destination publication is
 `task_move_incomplete`: `disposition="partial"`, never `nothing_written`, its
 prose a fixed shape — `destination:` and `source:` lines stating only what
 this call verified (it never says the source holds the task unless a re-read
 found it there; a source it did not write is "this call did not change it";
-a destination line says when it was re-checked; review r4), a `complete with:` line naming the exact call that finishes
-the move (string arguments as ASCII-only JSON), the destination's
-`content_hash` and `index (destination): …`. Every completing call omits
+a destination line says when it was re-checked), a `complete with:` line,
+the destination's `content_hash` when published and `index (destination): …`.
+When hashes are required, both partial and uncertain results tell the agent
+to stop and report. Any authorized recovery needs both current hashes.
+Optional mode names the exact recovery call (string arguments as ASCII-only
+JSON). In that mode every completing call omits
 `to_expected_hash` or passes a fresh one, and the line says so when the call
 supplied one. No completing call repeats the original `expected_hash` (a
 concurrent source edit makes it stale); one helper (`_completing_call`)

@@ -360,9 +360,17 @@ python -m src.services.embedding_budget init /var/lib/embedding-budget/usage.sql
   --migration-usd "$MIGRATION_LIMIT_USD" --weekly-usd "$WEEKLY_LIMIT_USD"
 ```
 
-Supply either or both allowances as applicable. Keep the existing ledger
-when switching modes. Change all participating containers together so that
-the end of migration stops further draws on its allowance. Do not delete the
+Supply either or both allowances. A single allowance is active immediately.
+With both configured, only migration spending is enabled initially. When
+migration finishes, drain all workers, keep the same ledger and run once:
+
+```bash
+python -m src.services.embedding_budget activate-weekly /var/lib/embedding-budget/usage.sqlite3
+```
+
+This step is one-way and repeatable. It preserves all charges and disables
+new reservations from old migration workers. Switch all workers to the
+weekly mode and amount before starting them again. Do not delete the
 ledger or restore an older copy to recover service because either operation
 loses recent spend history. The app opens only a provisioned ledger and
 blocks OpenAI embedding requests if it cannot verify enrollment or commit
@@ -383,10 +391,11 @@ were reserved. A warning logs once per week when reservations and recorded
 spend first reach half of the allowance.
 
 When a request's reservation will not fit, the app pauses that embedding
-attempt. Semantic search explains the refusal, hybrid search can use its
-keyword arm, and keyword search and edits remain available. The indexer
-records a provider failure, retains existing vectors and can retry outstanding
-notes when allowance is available. The migration allowance never renews.
+attempt. Semantic search explains the refusal. Hybrid search reports
+`embedding_budget_paused` and uses keywords alone. Editing remains available.
+The first budget refusal suspends new paid work for this index pass.
+Local work, including removal of excluded vectors, can continue. A later
+pass checks the allowance again. The migration allowance never renews.
 Weekly allowance has no rollover, and neither mode purchases credits.
 
 ### Chunk-vector reuse (#281, D16)

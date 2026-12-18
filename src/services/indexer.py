@@ -205,6 +205,7 @@ class EmbedPassResult:
     #: and 2,000 identical "connection refused" lines say nothing the count
     #: does not already say.
     first_error: str | None = None
+    budget_paused: bool = False
 
     def record_attempt(self) -> None:
         """One note issued a provider call. The only writer of `attempted`."""
@@ -234,6 +235,9 @@ class EmbedPassResult:
         distinguishes them by their message and not by a second count.
         """
         self.failures += 1
+        if failure.budget_paused:
+            self.budget_paused = True
+            logger.warning("Semantic indexing paused with outstanding work: %s", failure.message)
         if self.first_error is None:
             if failure.exc_type == "CardinalityMismatch":
                 self.first_error = (
@@ -6146,6 +6150,11 @@ async def _embed_vault_pinned(
                     skipped_excluded += 1
                     continue
 
+                if outcome.budget_paused:
+                    # Keep processing local exclusion removals above. A fresh
+                    # pass can attempt the pending embeddings after renewal.
+                    continue
+
                 # The read, the hash and the parse each run off the loop
                 # (#278, D8): a changed large note is seconds of I/O and CPU
                 # that would otherwise freeze every other request.
@@ -6339,7 +6348,8 @@ async def _embed_vault_pinned(
 
         if unembedded:
             logger.info(
-                f"Embedding complete{log_suffix}: {len(unembedded)} notes, "
+                f"Embedding {'paused' if outcome.budget_paused else 'complete'}{log_suffix}: "
+                f"{len(unembedded)} notes, "
                 f"{total_chunks} chunks ({total_submitted} submitted, "
                 f"{total_chunks - total_submitted} reused)"
                 + (
@@ -6553,6 +6563,11 @@ async def _reconcile_exclusions(
                 await _clear_chunks_truncated(session, row)
                 await session.commit()
                 removed += 1
+                continue
+
+            if outcome.budget_paused:
+                # Retain the old sweep fingerprint while restorations remain.
+                clean = False
                 continue
 
             # Included, and no vectors. The stamp is either a stale exclusion

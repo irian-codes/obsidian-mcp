@@ -348,10 +348,76 @@ def test_required_mode_binds_both_notes(world, monkeypatch):
     ]:
         out = run(tools.move_task_impl(src, key, dst, expected_hash=a, to_expected_hash=b))
         assert code_of(out) == code, out
+        if a == h(INBOX):
+            assert "to_expected_hash" in out
+        if code == "stale_precondition":
+            assert "Stop and report" in out and "resend" not in out
         assert (read(world, src), read(world, dst)) == (INBOX, original)
     out = run(tools.move_task_impl(src, key, dst, expected_hash=h(INBOX), to_expected_hash=h(original)))
     assert code_of(out) is None, out
     assert read(world, "Projects/Money.md") == MOVED_MONEY
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_strict_peer_change_while_planning_blocks_first_publication(world, monkeypatch, resume):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    key = setup_pair(world)
+    src, dst = "Inbox.md", "Projects/Money.md"
+    if resume:
+        write(world, dst, MOVED_MONEY)
+    original = tools.task_write.plan_move
+    peer = dst if resume else src
+    changed = read(world, peer) + "\n# Another edit\n"
+
+    def race(*args):
+        plan = original(*args)
+        write(world, peer, changed)
+        return plan
+
+    monkeypatch.setattr(tools.task_write, "plan_move", race)
+    out = run(tools.move_task_impl(src, key, dst, resume=resume,
+                                   expected_hash=h(INBOX), to_expected_hash=h(read(world, dst))))
+    assert code_of(out) == "concurrent_write", out
+    assert payload_of(out)["path"] == peer and payload_of(out)["nothing_written"] is True
+    assert read(world, peer) == changed
+    assert read(world, src if resume else dst) == (INBOX if resume else MONEY)
+    assert world.events == []
+
+
+def test_strict_destination_drift_after_insert_preserves_source(world, monkeypatch):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    key = setup_pair(world)
+    src, dst = "Inbox.md", "Projects/Money.md"
+    record = tools._record_note_events
+
+    async def intervening_edit(*args):
+        await record(*args)
+        write(world, dst, MOVED_MONEY + "\n# Another edit\n")
+
+    monkeypatch.setattr(tools, "_record_note_events", intervening_edit)
+    out = run(tools.move_task_impl(src, key, dst, expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
+    assert code_of(out) == "task_move_incomplete" and "stop and report" in out
+    assert payload_of(out)["reason"] == "destination_changed"
+    assert read(world, src) == INBOX
+    assert read(world, dst) == MOVED_MONEY + "\n# Another edit\n"
+
+
+def test_strict_uncertain_destination_publication_does_not_suggest_replay(world, monkeypatch):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    key = setup_pair(world)
+    src, dst = "Inbox.md", "Projects/Money.md"
+
+    def lost_reply(n, target):
+        write(world, dst, MOVED_MONEY)
+        raise OSError(errno.EIO, "I/O error")
+
+    writes = write_hook(monkeypatch, lost_reply)
+    out = run(tools.move_task_impl(src, key, dst, expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
+    assert code_of(out) == "publication_uncertain" and out.disposition == "partial"
+    assert "stop and report" in out and "read both notes" in out and "to_expected_hash" in out
+    assert "move_task(" not in out and "resume=true" not in out
+    assert writes == [dst]
+    assert read(world, src) == INBOX and read(world, dst) == MOVED_MONEY
 
 
 @pytest.mark.parametrize("source,line,needle", [

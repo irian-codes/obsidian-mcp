@@ -61,6 +61,37 @@ def test_missing_corrupt_or_unenrolled_db_cannot_admit(tmp_path):
         ledger.reserve(1)
 
 
+def test_fleet_switch_retires_old_workers_and_preserves_every_reservation(tmp_path):
+    path = tmp_path / "usage.sqlite3"
+    budget.init_ledger(path, {"migration": 20, "weekly": 10})
+    old = budget.BudgetLedger(path, "migration", 20)
+    new = budget.BudgetLedger(path, "weekly", 10)
+    pending = old.reserve(6)
+    with pytest.raises(budget.EmbeddingBudgetError, match="enrollment"):
+        new.reserve(1)
+    budget.activate_weekly(path)
+    new.reserve(10)
+    old.reconcile(pending, _usage(3), 6)
+    assert _spent(path) == 3
+    budget.activate_weekly(path)
+    for worker in (old, budget.BudgetLedger(path, "migration", 20)):
+        with pytest.raises(budget.EmbeddingBudgetError, match="enrollment"):
+            worker.reserve(1)
+    with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
+        new.reserve(1)
+
+
+def test_migration_only_enrollment_cannot_switch_or_reset(tmp_path):
+    path = tmp_path / "usage.sqlite3"
+    budget.init_ledger(path, {"migration": 4})
+    old = budget.BudgetLedger(path, "migration", 4)
+    old.reserve(4)
+    with pytest.raises(budget.EmbeddingBudgetError, match="no weekly"):
+        budget.activate_weekly(path)
+    with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
+        old.reserve(1)
+
+
 def test_weekly_uses_madrid_mondays_and_migration_never_resets(tmp_path, monkeypatch, caplog):
     # The summer reset is 22:00 UTC on Sunday. The Monday after the
     # autumn clock change starts an hour later in UTC.
@@ -77,6 +108,7 @@ def test_weekly_uses_madrid_mondays_and_migration_never_resets(tmp_path, monkeyp
     one_off = budget.BudgetLedger(path, "migration", 2)
     weekly = budget.BudgetLedger(path, "weekly", 10)
     one_off.reserve(2)
+    budget.activate_weekly(path)
     reservation = weekly.reserve(5)
     weekly.reserve(5)
     with pytest.raises(budget.EmbeddingBudgetError, match="Monday"):
@@ -101,7 +133,7 @@ def test_weekly_uses_madrid_mondays_and_migration_never_resets(tmp_path, monkeyp
     Clock.current = Clock.current.replace(hour=23, minute=0)
     assert budget._weekly_period() == "weekly:2026-10-26"
     weekly.reserve(10)
-    with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
+    with pytest.raises(budget.EmbeddingBudgetError, match="enrollment"):
         one_off.reserve(1)
 
 
@@ -285,7 +317,7 @@ async def test_cancellation_keeps_reservation_after_restart(configured, monkeypa
         budget.BudgetLedger(path, "migration", 4).reserve(1)
 
 
-async def test_index_recovers_at_weekly_reset(configured, monkeypatch):
+async def test_index_recovers_at_weekly_reset(configured, monkeypatch, caplog):
     path = configured(40, "weekly")
     period = "weekly:2026-10-19"
     monkeypatch.setattr(budget, "_weekly_period", lambda: period)
@@ -307,6 +339,8 @@ async def test_index_recovers_at_weekly_reset(configured, monkeypatch):
         monkeypatch.setattr(embeddings, "_openai_client", lambda: client)
         refused = await embeddings.embed_note(session, note, "Synthetic note content")
         assert refused.outcome == embeddings.NoteEmbedOutcome.PROVIDER_FAILED
+        assert refused.failure.budget_paused
+        assert note.file_path not in caplog.text
         assert note.embedded_content_hash == "old"
         session.execute.assert_not_awaited()
         provider.assert_not_called()

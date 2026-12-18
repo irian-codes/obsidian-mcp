@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import text
 
 from src.config import settings
-from src.services import embeddings, refusals, search, timing
+from src.services import embedding_budget, embeddings, refusals, search, timing
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +70,7 @@ ARMS_BOTH = "both"
 ARMS_KEYWORD_ONLY = "keyword_only"
 UNAVAILABLE_INPUT_REJECTED = "provider_input_rejected"
 UNAVAILABLE_PROVIDER_ERROR = "provider_error"
+UNAVAILABLE_BUDGET = "embedding_budget_paused"
 
 #: Test seam: awaited with the session between the keyword arm (step 4) and
 #: the semantic arm (step 5), when set. The integration suite commits a note
@@ -225,11 +226,12 @@ async def hybrid_search(
     try:
         query_embedding = await embeddings.get_embedding(query, kind="query")
     except Exception as exc:  # noqa: BLE001 — every provider failure degrades
-        unavailable = (
-            UNAVAILABLE_INPUT_REJECTED
-            if isinstance(exc, refusals.ProviderInputTooLarge)
-            else UNAVAILABLE_PROVIDER_ERROR
-        )
+        if isinstance(exc, embedding_budget.EmbeddingBudgetError):
+            unavailable = UNAVAILABLE_BUDGET
+        elif isinstance(exc, refusals.ProviderInputTooLarge):
+            unavailable = UNAVAILABLE_INPUT_REJECTED
+        else:
+            unavailable = UNAVAILABLE_PROVIDER_ERROR
         # The class name only, never the message: a provider's message can
         # echo the query (D4).
         logger.warning(

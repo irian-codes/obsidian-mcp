@@ -39,6 +39,7 @@ from sqlalchemy.sql.elements import TextClause  # noqa: E402
 from sqlalchemy.sql.selectable import Select  # noqa: E402
 
 import src.services.indexer as indexer  # noqa: E402
+from src.services.embedding_budget import EmbeddingBudgetError  # noqa: E402
 from src.services.embeddings import (  # noqa: E402
     EmbedNoteFailure,
     EmbedNoteResult,
@@ -244,6 +245,33 @@ def _no_sweep(monkeypatch):
 # ══════════════════════════════════════════════════════════════════════════
 # The outage the record must not hide
 # ══════════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.parametrize("with_backlog", [True, False])
+def test_shared_allowance_pauses_paid_work_but_keeps_local_exclusion_cleanup(
+    monkeypatch, tmp_path, caplog, with_backlog,
+):
+    backlog = {"first.md": "first", "later.md": "later"} if with_backlog else {}
+    sweep = [("one.md", "one", False), ("two.md", "two", False), ("excluded.md", "old", True)]
+    _, session, _, _ = _fixture(monkeypatch, tmp_path, backlog, sweep=sweep)
+    monkeypatch.setattr(indexer.settings, "embedding_exclude_patterns", ["excluded.md"])
+    calls = []
+
+    async def paused(_session, note, _content, **kwargs):
+        calls.append(note.file_path)
+        return EmbedNoteResult(
+            outcome=NoteEmbedOutcome.PROVIDER_FAILED,
+            chunks_submitted=1, chunks_embedded=0, truncated=False,
+            failure=EmbedNoteFailure.capture(EmbeddingBudgetError("allowance exhausted"), requested=1),
+        )
+
+    monkeypatch.setattr(indexer, "embed_note", paused)
+    result = asyncio.run(indexer.embed_vault(user_id=7))
+    assert calls == (["first.md"] if with_backlog else ["one.md"])
+    assert result.budget_paused and result.failures == 1 and not result.embedded
+    assert "EmbeddingBudgetError" in result.failure_summary
+    assert "Semantic indexing paused" in caplog.text
+    assert any("DELETE FROM note_embeddings" in str(stmt) for stmt in session.statements)
 
 
 def test_a_total_outage_records_the_failure_and_no_embedded_notes(

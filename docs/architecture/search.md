@@ -356,9 +356,16 @@ arm's top 50, not the full rankings** (L3): a note at rank 51 in both
 1 (`1/61`); the header's always-present `arm_depth: keyword n/50, semantic
 c/50 chunks` says when an arm was full.
 
+**Embedding exclusions.** Semantic, related and hybrid vector results apply
+the current exclusion globs before deduplication and reranking. Related
+search also checks its source. Excluded rows can consume candidate slots
+until the indexer removes their vectors. Pages may be short during this
+interval. The keyword arm still includes eligible keyword hits.
+
 **Degradation (D4).** Any exception from the embedding call — and only that
 call — makes the semantic arm unavailable: `ProviderInputTooLarge` →
-`provider_input_rejected`, anything else → `provider_error`. One WARNING
+`provider_input_rejected`, a shared ledger refusal → `embedding_budget_paused`,
+anything else → `provider_error`. One WARNING
 with the exception's **class name only** (a provider message can echo the
 query). The call returns the keyword arm alone, scored by its keyword term,
 marked `arms: keyword-only (semantic unavailable: <code>)` in the header and

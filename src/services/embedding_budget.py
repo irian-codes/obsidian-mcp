@@ -21,12 +21,16 @@ BASE_URL = "https://api.openai.com/v1"
 # $0.02 per million input tokens is exactly $1 per 50 million input tokens.
 _TOKENS_PER_DOLLAR = 50_000_000
 _APPLICATION_ID = 0x4F4D4542  # "OMEB"
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE allowances (
     mode TEXT PRIMARY KEY CHECK (mode IN ('migration', 'weekly')),
     token_limit INTEGER NOT NULL CHECK (token_limit > 0)
+) STRICT;
+CREATE TABLE active_allowance (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    mode TEXT NOT NULL REFERENCES allowances(mode)
 ) STRICT;
 CREATE TABLE periods (
     period TEXT PRIMARY KEY,
@@ -67,6 +71,8 @@ def init_ledger(path: Path, allowances: dict[BudgetMode, int]) -> None:
         db.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
         with db:
             db.executemany("INSERT INTO allowances VALUES (?, ?)", allowances.items())
+            mode = "migration" if "migration" in allowances else "weekly"
+            db.execute("INSERT INTO active_allowance VALUES (1, ?)", (mode,))
             db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
             db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -101,37 +107,48 @@ def _actual_usage(data: dict, upper_tokens: int) -> int | None:
     return None
 
 
+@contextmanager
+def _transaction(path: Path) -> Iterator[sqlite3.Connection]:
+    try:
+        with closing(sqlite3.connect(
+            path.as_uri() + "?mode=rw", uri=True, timeout=1.0,
+        )) as db, db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE")
+            application_id = db.execute("PRAGMA application_id").fetchone()[0]
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if (application_id, version) != (_APPLICATION_ID, _SCHEMA_VERSION):
+                raise EmbeddingBudgetError("OpenAI embedding budget ledger has an unknown format.")
+            yield db
+    except (sqlite3.Error, OSError, ZoneInfoNotFoundError, ValueError):
+        raise EmbeddingBudgetError("OpenAI embedding budget ledger is unavailable.") from None
+
+
+def activate_weekly(path: Path) -> None:
+    """Retire migration spending across the fleet. Never reset a period."""
+    with _transaction(path) as db:
+        if not db.execute("SELECT 1 FROM allowances WHERE mode='weekly'").fetchone():
+            raise EmbeddingBudgetError("The ledger has no weekly enrollment.")
+        if db.execute("UPDATE active_allowance SET mode='weekly' WHERE id=1").rowcount != 1:
+            raise EmbeddingBudgetError("The ledger has no active allowance.")
+
+
 @dataclass(frozen=True)
 class BudgetLedger:
     path: Path
     mode: BudgetMode
     limit: int
 
-    @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
-        try:
-            with closing(sqlite3.connect(
-                self.path.as_uri() + "?mode=rw", uri=True, timeout=1.0,
-            )) as db, db:
-                db.execute("PRAGMA synchronous=FULL")
-                db.execute("PRAGMA foreign_keys=ON")
-                db.execute("BEGIN IMMEDIATE")
-                application_id = db.execute("PRAGMA application_id").fetchone()[0]
-                version = db.execute("PRAGMA user_version").fetchone()[0]
-                if (application_id, version) != (_APPLICATION_ID, _SCHEMA_VERSION):
-                    raise EmbeddingBudgetError("OpenAI embedding budget ledger has an unknown format.")
-                yield db
-        except (sqlite3.Error, OSError, ZoneInfoNotFoundError, ValueError):
-            raise EmbeddingBudgetError("OpenAI embedding budget ledger is unavailable.") from None
-
     def reserve(self, upper_tokens: int) -> str:
         # Even an empty input is charged at least one token if its outcome is
         # uncertain. The byte bound covers any nonempty text sent to this model.
         upper_tokens = max(1, upper_tokens)
         reservation_id = uuid4().hex
-        with self._transaction() as db:
+        with _transaction(self.path) as db:
             allowance = db.execute(
-                "SELECT token_limit FROM allowances WHERE mode=?", (self.mode,)
+                "SELECT token_limit FROM allowances JOIN active_allowance USING (mode) WHERE mode=?",
+                (self.mode,),
             ).fetchone()
             if allowance != (self.limit,):
                 raise EmbeddingBudgetError(
@@ -175,7 +192,7 @@ class BudgetLedger:
         if actual is None:
             return
         try:
-            with self._transaction() as db:
+            with _transaction(self.path) as db:
                 row = db.execute(
                     "SELECT period, upper_tokens FROM reservations WHERE id=?", (reservation_id,)
                 ).fetchone()
@@ -199,16 +216,21 @@ def _main() -> None:
     init.add_argument("path", type=Path)
     init.add_argument("--migration-usd", type=Decimal)
     init.add_argument("--weekly-usd", type=Decimal)
+    switch = subparsers.add_parser("activate-weekly", help="Permanently end migration spending")
+    switch.add_argument("path", type=Path)
     args = parser.parse_args()
-    amounts: dict[BudgetMode, Decimal | None] = {
-        "migration": args.migration_usd,
-        "weekly": args.weekly_usd,
-    }
     try:
+        if args.command == "activate-weekly":
+            activate_weekly(args.path)
+            return
+        amounts: dict[BudgetMode, Decimal | None] = {
+            "migration": args.migration_usd,
+            "weekly": args.weekly_usd,
+        }
         init_ledger(args.path, {
             mode: token_limit(amount) for mode, amount in amounts.items() if amount is not None
         })
-    except (OSError, sqlite3.Error, ValueError) as exc:
+    except (OSError, sqlite3.Error, ValueError, EmbeddingBudgetError) as exc:
         parser.error(str(exc))
 
 

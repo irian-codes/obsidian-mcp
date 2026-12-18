@@ -1,5 +1,6 @@
 import asyncio
 import enum
+import fnmatch
 import json
 import logging
 import math
@@ -2212,6 +2213,8 @@ class EmbedNoteFailure:
     requested: int | None = None
     #: Vectors the provider returned. Set for the cardinality mismatch only.
     received: int | None = None
+    #: A shared spending restriction applies to subsequent notes as well.
+    budget_paused: bool = False
 
     @classmethod
     def capture(cls, exc: BaseException, *, requested: int) -> "EmbedNoteFailure":
@@ -2220,6 +2223,7 @@ class EmbedNoteFailure:
             exc_type=type(exc).__name__,
             message=str(exc)[:MAX_EMBED_FAILURE_MESSAGE_CHARS],
             requested=requested,
+            budget_paused=isinstance(exc, embedding_budget.EmbeddingBudgetError),
         )
 
     @classmethod
@@ -2601,7 +2605,10 @@ async def embed_note(
             # one — nothing certified, previous vectors intact, the note
             # retried next pass. Only the search tools translate this
             # exception into a caller-facing refusal.
-            logger.warning(f"Failed to embed {note.file_path}: {e}")
+            # A local allowance refusal is pass-wide. Report it once via the
+            # pass record, without logging the path of every deferred note.
+            if not isinstance(e, embedding_budget.EmbeddingBudgetError):
+                logger.warning(f"Failed to embed {note.file_path}: {e}")
             return EmbedNoteResult(
                 outcome=NoteEmbedOutcome.PROVIDER_FAILED,
                 chunks_submitted=len(sent),
@@ -2864,6 +2871,11 @@ class SemanticArm:
     fetched_at: float = 0.0
 
 
+def embedding_excluded(path: str) -> bool:
+    """Apply the indexer's path policy even before its next cleanup pass."""
+    return any(fnmatch.fnmatch(path, pattern) for pattern in settings.embedding_exclude_patterns or ())
+
+
 async def semantic_arm_rows(
     session: AsyncSession,
     query_embedding: list[float],
@@ -2982,6 +2994,10 @@ async def semantic_arm_rows(
     #: first), kept only for `rerank=true` — the rows the dedupe drops.
     by_note: dict[int, list] = {}
     for row in rows:
+        # A move can re-key a vector before the sweep removes it. Apply
+        # exclusions before ranking, building previews or sending rerank text.
+        if embedding_excluded(row.file_path):
+            continue
         if with_rerank_text:
             by_note.setdefault(row.note_id, []).append(row)
         if row.note_id in seen:

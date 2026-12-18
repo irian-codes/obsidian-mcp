@@ -69,6 +69,7 @@ from src.models.db import UsageLog
 from src.services import concurrency, empty_folders, rate_limits, refusals, security_events, timing
 from src.services.tool_outcomes import BodyOutcome, body_refusal as _body_refusal
 from src.services.embeddings import (
+    embedding_excluded,
     rechunk_pending_count,
     section_of,
     semantic_search,
@@ -3978,6 +3979,7 @@ def _precondition_error(
     no_incumbent: bool = False,
     over_cap: bool = False,
     enforceable: bool = True,
+    hash_argument: str = "expected_hash",
 ) -> str | None:
     """The rest of the ladder. `None` means "the write may proceed".
 
@@ -4000,6 +4002,7 @@ def _precondition_error(
             comparison is possible.
         enforceable: whether `WRITE_PRECONDITION_REQUIRED` applies to this
             call at all.
+        hash_argument: name of the parameter that binds this file's bytes.
     """
     syntax = _precondition_syntax_error(tool, expected_hash, path=path)
     if syntax is not None:
@@ -4062,10 +4065,9 @@ def _precondition_error(
             return None
         return _precondition_refusal(
             f"{tool}: this deployment requires every write to name the bytes "
-            "it is replacing (WRITE_PRECONDITION_REQUIRED). Resend with "
-            f"expected_hash. Nothing was written. {path} currently hashes to "
-            f"{current_hash}, which you may send as expected_hash if nothing "
-            "changes in between.",
+            "it is replacing (WRITE_PRECONDITION_REQUIRED). Nothing was written. "
+            f"Read {path} and supply its whole-file content_hash as {hash_argument}. "
+            f"Its current hash is {current_hash}.",
             refusals.PRECONDITION_REQUIRED,
             path=path,
             current_hash=current_hash,
@@ -4074,12 +4076,21 @@ def _precondition_error(
     if expected_hash == current_hash:
         return None
 
+    if required:
+        return _precondition_refusal(
+            f"{tool}: {path} changed since the read that supplied {hash_argument}. "
+            f"Nothing was written. Its current content_hash is {current_hash}. "
+            "Stop and report the conflict. Do not retry automatically.",
+            refusals.STALE_PRECONDITION,
+            path=path,
+            current_hash=current_hash,
+        )
     return _precondition_refusal(
         f"{tool}: {path} has changed since the hash you supplied was taken, so "
         "this write was refused rather than applied to bytes you have not "
         f"seen. Nothing was written. Its current content_hash is {current_hash}"
         " — re-read the file, recompute the write from its current bytes, and "
-        "resend; the hash named here may be sent as expected_hash if nothing "
+        f"resend; the hash named here may be sent as {hash_argument} if nothing "
         f"else changes in between. {_PRECONDITION_READ_HINT}",
         refusals.STALE_PRECONDITION,
         path=path,
@@ -4099,7 +4110,7 @@ def _concurrent_write_refusal(
     **code** rather than by prose shape: `stale_precondition` means "the file
     moved before you called, and here is the new hash"; `concurrent_write`
     means "the file moved during my call, so no hash from before it can be
-    valid — re-read and retry".
+    valid". In required mode the caller should report either conflict.
 
     `nothing_written` is a parameter because a post-rename failure is a
     *partial success*: `move_note`'s rename has committed, and a caller told
@@ -4492,8 +4503,8 @@ def _is_in_call_conflict(exc: BaseException) -> bool:
     """Is `exc` the publish-time comparison refusing, rather than an I/O error?
 
     The two are told apart because they mean different things to an agent:
-    a conflict says "re-read and retry", an `OSError` says "this write did not
-    happen for a reason retrying will not fix". `_atomic_write_at` raises the
+    a conflict invalidates the client's read. An `OSError` may leave the
+    outcome uncertain. `_atomic_write_at` raises the
     conflict as a `RuntimeError` carrying `File changed while editing: <name>`.
     """
     return isinstance(exc, RuntimeError) and str(exc).startswith(
@@ -5155,6 +5166,14 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
             timing.record_results(())
             return _body_refusal(f"Note not found: {path}", "related_source_not_found")
 
+        if embedding_excluded(path):
+            timing.add_ms("db_ms", time.monotonic() - db_start)
+            timing.record_results(())
+            return _body_refusal(
+                "The source path is excluded from semantic search. Keyword search is available.",
+                "related_source_not_embedded",
+            )
+
         # `IS DISTINCT FROM`, so a NULL `embedded_content_hash` is stale rather
         # than NULL-propagating into "fresh" — Python's `!=` against `None` is
         # already that operator. Computed here, from the row every return path
@@ -5219,7 +5238,7 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
         # Re-sort by the selected full-precision `distance` **before** the
         # dedupe, so the nearest chunk per note and the presented order are
         # both full precision.
-        rows = sorted(rows, key=lambda r: r.distance)
+        rows = sorted((r for r in rows if not embedding_excluded(r.file_path)), key=lambda r: r.distance)
         # The owner-scoped transition count, in the vector query's snapshot.
         pending = await rechunk_pending_count(session, uid)
 
@@ -9865,10 +9884,8 @@ async def add_task_impl(
 # `plan_move_within` (D13).
 
 
-class _DestinationCheckFailed(Exception):
-    """D10 6(b) failed inside the source publication's callback, before the
-    source write: nothing was written to the source. ``state`` is
-    ``changed`` or ``unverified``."""
+class _MoveCheckFailed(Exception):
+    """The other note failed its check inside a confirmed publication."""
 
     def __init__(self, state: str, detail: str | None = None):
         super().__init__(state)
@@ -9883,31 +9900,50 @@ def _move_error_text(exc: BaseException) -> str:
     return _task_quote(f"{name}: {exc}", 160)
 
 
-def _destination_presence(target, k: int, moved, cap_bytes: int) -> tuple[str, str | None]:
-    """D10 6(b), synchronous: ``holds``, ``changed`` (read, or no file at the
-    name, and the lines are absent or different at line ``k``) or
-    ``unverified`` (the read itself failed: no claim about the contents)."""
+def _move_peer_bytes(target, cap_bytes: int, expected: bytes | None) -> bytes:
+    """Recheck the other anchored note after planning and root confirmation."""
     try:
         data = read_bytes_at(target, max_bytes=cap_bytes, label=target.rel)
     except FileNotFoundError:
-        return "changed", None
+        raise _MoveCheckFailed("changed") from None
     except Exception as exc:  # noqa: BLE001 - EACCES, ELOOP, not regular, over the cap
-        return "unverified", _move_error_text(exc)
+        raise _MoveCheckFailed("unverified", _move_error_text(exc)) from None
+    if expected is not None and data != expected:
+        raise _MoveCheckFailed("changed")
+    return data
+
+
+def _move_peer_refusal(path: str, exc: _MoveCheckFailed) -> BodyOutcome:
+    message = (f"move_task: could not confirm the original bytes of `{_escape_task_path(path)}`. "
+               "Nothing was written. Stop and report the conflict. Do not retry automatically.")
+    if exc.state == "unverified":
+        return _body_refusal(message, "io_failure")
+    return _concurrent_write_refusal(message, path)
+
+
+def _check_destination_presence(data: bytes, k: int, moved) -> None:
+    """D10 6(b): verify the destination still holds the task at its expected line."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         # Read, but not text this server can compare: nothing is claimed
         # about where the moved lines are (implementation review r1).
-        return "unverified", "its bytes are not valid UTF-8"
+        raise _MoveCheckFailed("unverified", "its bytes are not valid UTF-8") from None
     # The moved lines at their position AND still the moved task under the
     # pass's own extraction (review r2: an unclosed fence opened above them
     # keeps the bytes but hides the task).
     if task_write.destination_still_holds_task(text, k, moved):
-        return "holds", None
+        return
     if task_write.destination_still_holds(text, k, moved.lines):
         # The bytes are in place but no longer read as the task (review r3).
-        return "not_a_task", None
-    return "changed", None
+        raise _MoveCheckFailed("not_a_task")
+    raise _MoveCheckFailed("changed")
+
+
+_STRICT_MOVE_RECOVERY = (
+    "stop and report the partial or uncertain move. Do not retry automatically. "
+    "Before any authorized recovery, read both notes and supply fresh expected_hash and to_expected_hash"
+)
 
 
 def _move_arg(value: str) -> str:
@@ -10058,8 +10094,9 @@ def _move_incomplete(
         src = unchanged
         complete = f"{resume} once the vault assignment is restored"
     if settings.write_precondition_required:
-        complete = ("stop and report the partial move. Before any authorized recovery, "
-                    "read both notes and supply fresh expected_hash and to_expected_hash")
+        if reason == "destination_changed":
+            dest = "changed or disappeared since it was checked. The moved task is unverified"
+        complete = _STRICT_MOVE_RECOVERY
     elif to_hash_supplied and dest_published:
         complete += (" (omit to_expected_hash, or pass the destination's fresh content_hash: "
                      "the one this call sent is stale)")
@@ -10089,7 +10126,8 @@ def _move_incomplete(
     )
 
 
-def _move_read(tool: str, target, path: str, expected_hash: str | None, cap_name: str, cap_bytes: int):
+def _move_read(tool: str, target, path: str, expected_hash: str | None, cap_name: str, cap_bytes: int,
+               *, hash_argument: str = "expected_hash"):
     """One note's read and precondition ladder, exactly as `_run_task_write`
     runs them. In required mode both notes need their own hash."""
     try:
@@ -10105,6 +10143,7 @@ def _move_read(tool: str, target, path: str, expected_hash: str | None, cap_name
         return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
     if err := _precondition_error(
         tool, path, data, expected_hash, cap_name=cap_name, cap_bytes=cap_bytes,
+        hash_argument=hash_argument,
     ):
         return err
     try:
@@ -10288,7 +10327,8 @@ async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, ef
         if isinstance(got, str):
             return got
         src_bytes, src_text = got
-        got = _move_read(tool, dst, to_path, to_expected_hash, cap_name, cap_bytes)
+        got = _move_read(tool, dst, to_path, to_expected_hash, cap_name, cap_bytes,
+                         hash_argument="to_expected_hash")
         if isinstance(got, str):
             return got
         dst_bytes, dst_text = got
@@ -10306,12 +10346,18 @@ async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, ef
         if plan.insert is None:
             break  # resume: the destination already holds the block (D9)
         new_d = plan.insert.new_text
+
+        def publish_destination(c):
+            if settings.write_precondition_required:
+                _move_peer_bytes(src, cap_bytes, src_bytes)
+            return write_file_at(dst, new_d, expected=dst_bytes, confirmation=c)
+
         try:
-            err, _ = await _confirmed_publication(
-                uid, lambda c, t=dst, b=new_d, o=dst_bytes: write_file_at(t, b, expected=o, confirmation=c),
-            )
+            err, _ = await _confirmed_publication(uid, publish_destination)
             if err:
                 return err
+        except _MoveCheckFailed as exc:
+            return _move_peer_refusal(src_rel, exc)
         except vault_fs.PermissionsNotApplied as e:
             # Row 6a: raised before anything was published.
             return _body_refusal(
@@ -10331,12 +10377,15 @@ async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, ef
             # Row 6: the rename may or may not have happened.
             timing.record("move_outcome", "uncertain")
             P, D = _escape_task_path(src_rel), _escape_task_path(dst_rel)
+            recovery = _STRICT_MOVE_RECOVERY if settings.write_precondition_required else (
+                f"read_note(path={_move_arg(dst_rel)}); if it holds the moved "
+                f"lines, {_completing_call(src_rel, task_id, dst_rel, resume=True)}, "
+                f"otherwise {_completing_call(src_rel, task_id, dst_rel)}"
+            )
             return BodyOutcome(
                 f"{tool}: the write of `{D}` failed part-way ({_move_error_text(e)}), so it may "
                 f"or may not hold the task. This call did not change `{P}`.\n"
-                f"complete with: read_note(path={_move_arg(dst_rel)}); if it holds the moved "
-                f"lines, {_completing_call(src_rel, task_id, dst_rel, resume=True)}, "
-                f"otherwise {_completing_call(src_rel, task_id, dst_rel)}",
+                f"complete with: {recovery}",
                 refusals.Refusal(code="publication_uncertain", path=_precondition_path(dst_rel)),
                 disposition="partial",
             )
@@ -10378,14 +10427,18 @@ async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, ef
         def publish_source(c, r=removal, o=src_bytes):
             # D10 6(b) then 6(c), synchronously: no suspension point between
             # the presence check and the source write.
-            state, detail = _destination_presence(dst, dest_line, moved, cap_bytes)
-            if state != "holds":
-                raise _DestinationCheckFailed(state, detail)
+            expected = None
+            if settings.write_precondition_required:
+                expected = new_d_bytes if dest_published else dst_bytes
+            data = _move_peer_bytes(dst, cap_bytes, expected)
+            _check_destination_presence(data, dest_line, moved)
             return write_file_at(src, r.new_text, expected=o, confirmation=c)
 
         try:
             err, _ = await _confirmed_publication(uid, publish_source)
-        except _DestinationCheckFailed as exc:
+        except _MoveCheckFailed as exc:
+            if settings.write_precondition_required and not dest_published:
+                return _move_peer_refusal(dst_rel, exc)
             reason = {"changed": "destination_changed",
                       "not_a_task": "destination_not_a_task"}.get(exc.state, "destination_unverified")
             return incomplete(reason, detail=exc.detail)

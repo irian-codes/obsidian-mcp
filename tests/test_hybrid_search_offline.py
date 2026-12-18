@@ -279,6 +279,7 @@ def test_limit_is_clamped_to_1_and_50(monkeypatch):
 
 
 @pytest.mark.parametrize("exc, code", [
+    (hybrid.embedding_budget.EmbeddingBudgetError("SECRET-QUERY-ECHO"), "embedding_budget_paused"),
     (RuntimeError("connection refused while sending SECRET-QUERY-ECHO"), "provider_error"),
     (refusals.ProviderInputTooLarge("SECRET-QUERY-ECHO is too long"), "provider_input_rejected"),
 ])
@@ -312,6 +313,21 @@ ZERO_TOKENS = (
     "semantic: 0 notes, keyword: 0 notes (all 0, any 0), in both: 0",
     "stale: 0, truncated: 0", "without excerpt: 0", "shown: 0",
 )
+
+
+def test_excluded_note_remains_keyword_only_before_vector_cleanup(monkeypatch):
+    monkeypatch.setattr(settings, "keyword_snippet_rows", 0)
+    monkeypatch.setattr(settings, "embedding_exclude_patterns", ["Private/*"])
+    hidden = "Private/Moved.md"
+    session = _Session(
+        ranked=[[kw_row(1, hidden)]],
+        semantic=[[sem_row(1, hidden, chunk="EXCLUDED"), sem_row(2, "visible.md")]],
+    )
+    result = _search(session)
+    assert result.semantic_rows == 1 and result.overlap == 0
+    text, paths = _render("q", result)
+    assert set(paths) == {hidden, "visible.md"} and "EXCLUDED" not in text
+    assert "semantic_rank: -" in next(line for line in text.splitlines() if hidden in line)
 
 
 def test_degraded_and_empty_says_keyword_only(monkeypatch):

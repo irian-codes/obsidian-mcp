@@ -436,6 +436,29 @@ async def test_find_related_zero_rows_falls_back_to_exact_scan(monkeypatch, hold
 
 
 @pytest.mark.asyncio
+async def test_moved_vectors_outside_scope_are_hidden_before_cleanup(monkeypatch, holder):
+    monkeypatch.setattr(tools.settings, "embedding_exclude_patterns", ["Private/*"])
+    hidden = "Private/Moved.md"
+    session = _RecordingSession([[
+        _semantic_row(2, hidden, [1.0, 0.0, 0.0], 0.01),
+        _semantic_row(3, "visible.md", [0.6, 0.8, 0.0], 0.4),
+    ]])
+    assert [r["path"] for r in await semantic_search(session, "q")] == ["visible.md"]
+
+    related = _FindRelatedSession(_Note(1, "src.md"), [[1.0, 0.0, 0.0]],
+                                  [[_RelatedRow(2, hidden, 0.01), _RelatedRow(3, "visible.md", 0.4)]])
+    _install_find_related_session(monkeypatch, related)
+    out = await tools.find_related_impl("src.md")
+    assert "visible.md" in out and hidden not in out
+
+    excluded = _FindRelatedSession(_Note(2, hidden), [[1.0, 0.0, 0.0]], [])
+    _install_find_related_session(monkeypatch, excluded)
+    out = await tools.find_related_impl(hidden)
+    assert "excluded from semantic search" in out
+    assert len(_selects(excluded.statements)) == 1
+
+
+@pytest.mark.asyncio
 async def test_find_related_orders_by_distance(monkeypatch, holder):
     session = _FindRelatedSession(
         _Note(1, "src.md"),

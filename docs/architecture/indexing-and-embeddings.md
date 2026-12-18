@@ -335,6 +335,60 @@ admitted plaintext hop in clear; no reranker key; no panel indicator; the key
 lives in process memory and in the container environment; a key with
 deliberate surrounding whitespace cannot be matched.
 
+### Shared OpenAI embedding spend limit
+
+The standard OpenAI API's `text-embedding-3-small` model can use a shared
+spend ledger. Set all three environment variables on every participating
+app container. Leaving them all unset preserves the default provider
+behavior.
+
+| Variable | Value |
+|---|---|
+| `OPENAI_EMBEDDING_BUDGET_DB` | Absolute path to the ledger on the shared mount |
+| `OPENAI_EMBEDDING_BUDGET_MODE` | `migration` for one lifetime allowance, or `weekly` for an allowance beginning each Monday at 00:00 Europe/Madrid |
+| `OPENAI_EMBEDDING_BUDGET_USD` | Dollar allowance for the selected mode, matching its ledger enrollment |
+
+Provision the ledger once as the app's OS user. Bind-mount the same writable
+directory from a local Linux filesystem into every participating app
+container. SQLite needs write access to the directory for its journal. Give
+access only to the app and ledger operator, keep the directory outside all
+vaults, and keep it across restarts, replacements, and deployments. Use a
+single host and shared directory for each aggregate cap.
+
+```bash
+python -m src.services.embedding_budget init /var/lib/embedding-budget/usage.sqlite3 \
+  --migration-usd "$MIGRATION_LIMIT_USD" --weekly-usd "$WEEKLY_LIMIT_USD"
+```
+
+Supply either or both allowances as applicable. Keep the existing ledger
+when switching modes. Change all participating containers together so that
+the end of migration stops further draws on its allowance. Do not delete the
+ledger or restore an older copy to recover service because either operation
+loses recent spend history. The app opens only a provisioned ledger and
+blocks OpenAI embedding requests if it cannot verify enrollment or commit
+the reservation.
+
+Each outbound attempt reserves one input token per UTF-8 byte in the actual
+query or indexing payload, with a minimum of one token per input. This
+includes any query instruction, every batch slice and each retry. Accounting
+uses the [standard price](https://developers.openai.com/api/docs/models/text-embedding-3-small)
+of $0.02 per million input tokens before credits. Recheck that price before
+enrollment or an upgrade. If the price changes, pause these workers and
+account for previous spending before changing the conversion. The
+ledger releases excess reservation only after a valid response for the
+expected model with matching positive integer prompt and total counts within
+the bound. Timeout, cancellation, errors and unverifiable usage keep the
+conservative charge. In-flight attempts belong to the week in which they
+were reserved. A warning logs once per week when reservations and recorded
+spend first reach half of the allowance.
+
+When a request's reservation will not fit, the app pauses that embedding
+attempt. Semantic search explains the refusal, hybrid search can use its
+keyword arm, and keyword search and edits remain available. The indexer
+records a provider failure, retains existing vectors and can retry outstanding
+notes when allowance is available. The migration allowance never renews.
+Weekly allowance has no rollover, and neither mode purchases credits.
+
 ### Chunk-vector reuse (#281, D16)
 
 A stored vector is reused for a chunk whose **provider input** is

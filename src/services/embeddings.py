@@ -7,7 +7,7 @@ import re
 import time
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Callable, Literal, Protocol
+from typing import Awaitable, Callable, Literal, Protocol
 
 import httpx
 from sqlalchemy import delete, select, text, update
@@ -19,7 +19,7 @@ from src.config import (
     settings,
 )
 from src.models.db import NoteEmbedding, NoteMetadata
-from src.services import refusals, timing
+from src.services import embedding_budget, refusals, timing
 from src.services.filters import apply_note_filters
 from src.services.index_state import (
     KEY_EMBEDDING_FINGERPRINT,
@@ -1418,9 +1418,10 @@ async def _post_with_retries(
     timeout: float,
     max_attempts: int,
     base_delay: float,
-    parse: Callable[[httpx.Response], list[list[float]]],
+    parse: Callable[[httpx.Response], Awaitable[list[list[float]]]],
     input_limit: Callable[[httpx.Response], Exception | None] | None,
     refuse: Callable[[httpx.Response], Exception | None] | None = None,
+    before_attempt: Callable[[], Awaitable[None]] | None = None,
 ) -> list[list[float]]:
     """POST `payload`, retrying 429/5xx and transport errors with exponential
     backoff; the loop the OpenAI and TEI providers share.
@@ -1432,9 +1433,13 @@ async def _post_with_retries(
     `None` instead of a callable for a provider with no such refusal.
     `refuse` has the same shape, for any other non-retried status a provider
     explains in its own words (TEI's 401/403, #426); OpenAI passes none.
+    `before_attempt` authorizes each POST, including retries, outside the
+    transport error handler so a local refusal cannot be retried.
     """
     last_exc: Exception | None = None
     for attempt in range(1, max_attempts + 1):
+        if before_attempt is not None:
+            await before_attempt()
         try:
             response = await client.post(
                 url, headers=headers, json=payload, timeout=timeout
@@ -1448,7 +1453,7 @@ async def _post_with_retries(
 
         status = response.status_code
         if status == 200:
-            return parse(response)
+            return await parse(response)
 
         # Decided **before** `retryable`, deliberately: an input the provider
         # will not accept fails identically on every attempt, so retrying it
@@ -1589,7 +1594,30 @@ class OpenAIProvider:
             "dimensions": settings.embedding_dimensions,
         }
 
-        def parse(response: httpx.Response) -> list[list[float]]:
+        budget = None
+        reservation = None
+        upper_tokens = 0
+        path = settings.openai_embedding_budget_db
+        mode = settings.openai_embedding_budget_mode
+        usd = settings.openai_embedding_budget_usd
+        if path is not None or mode is not None or usd is not None:
+            if (
+                path is None or mode is None or usd is None
+                or url != f"{embedding_budget.BASE_URL}/embeddings"
+                or payload["model"] != embedding_budget.MODEL
+            ):
+                raise embedding_budget.EmbeddingBudgetError(
+                    "OpenAI embedding price or budget could not be verified."
+                )
+            budget = embedding_budget.BudgetLedger(path, mode, embedding_budget.token_limit(usd))
+            upper_tokens = sum(max(1, len(item.encode("utf-8"))) for item in inputs)
+
+        async def reserve() -> None:
+            nonlocal reservation
+            if budget is not None:
+                reservation = await asyncio.to_thread(budget.reserve, upper_tokens)
+
+        async def parse(response: httpx.Response) -> list[list[float]]:
             data = response.json()
             rows = data.get("data") if isinstance(data, dict) else None
             if isinstance(rows, list):
@@ -1606,7 +1634,10 @@ class OpenAIProvider:
                     f"OpenAI returned {got} vectors with indices not "
                     f"exactly 0..{len(inputs) - 1} for {len(inputs)} inputs"
                 )
-            return [r["embedding"] for r in rows]
+            vectors = [r["embedding"] for r in rows]
+            if budget is not None and reservation is not None:
+                await asyncio.to_thread(budget.reconcile, reservation, data, upper_tokens)
+            return vectors
 
         def input_limit(response: httpx.Response) -> Exception | None:
             reason = _input_limit_reason(
@@ -1628,6 +1659,7 @@ class OpenAIProvider:
             base_delay=self.BASE_DELAY,
             parse=parse,
             input_limit=input_limit,
+            before_attempt=reserve if budget is not None else None,
         )
 
     async def embed_one(self, text: str, *, kind: EmbeddingKind) -> list[float]:
@@ -1936,6 +1968,9 @@ class TeiProvider:
     BASE_DELAY = 1.0
 
     async def _post(self, inputs: list[str]) -> list[list[float]]:
+        async def parse(response: httpx.Response) -> list[list[float]]:
+            return _parse_tei_vectors_rearming(response, len(inputs))
+
         return await _post_with_retries(
             _tei_client(),
             f"{settings.tei_url.rstrip('/')}/embed",
@@ -1945,9 +1980,7 @@ class TeiProvider:
             timeout=TEI_REQUEST_TIMEOUT_SECONDS,
             max_attempts=self.MAX_ATTEMPTS,
             base_delay=self.BASE_DELAY,
-            parse=lambda response: _parse_tei_vectors_rearming(
-                response, len(inputs)
-            ),
+            parse=parse,
             input_limit=None,
             refuse=_tei_embed_refusal,
         )

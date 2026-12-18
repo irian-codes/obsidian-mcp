@@ -19,6 +19,7 @@ fixtures as historical records. Review the smaller fork overlay separately.
 | Task edits | In required mode check the whole note, including both notes of a cross-note move. No replay on a conflict. | `test_task_tools_e2e.py`, `test_task_move_e2e.py` |
 | Extra tools | Empty directories only. Keep native attachment inspection and no-clobber image import opt-in. Keep temporary file credentials out of diagnostics. | `test_empty_folder_trees.py`, `test_chatgpt_*.py` |
 | Access and resource limits | Check SDK listings and direct calls for each permission. Account for all tools in the concurrency controller. | `test_issue_358_scoped_tools_list.py`, `integration/test_concurrency_tool_checkout_peaks_pg.py` |
+| Optional OpenAI [spend limit](architecture/indexing-and-embeddings.md#shared-openai-embedding-spend-limit) | Verify the provider price and model. All participating workers reserve before every POST, including retries. | `test_embedding_budget.py` |
 
 ## Rehearse and review
 

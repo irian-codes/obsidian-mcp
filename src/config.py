@@ -3,6 +3,8 @@ import logging
 import math
 import resource
 import sys
+from decimal import Decimal
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import unquote, urlparse, urlsplit
 
@@ -17,6 +19,7 @@ from pydantic import (
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, NoDecode, PydanticBaseSettingsSource
 
+from src.services import embedding_budget
 from src.services.transport_security import normalise_db_ssl_mode
 from src.vault_guide_config import VaultGuideConfig, parse_guide_config
 
@@ -746,8 +749,13 @@ class Settings(BaseSettings):
 
     embedding_provider: Literal["ollama", "openai", "tei"] = "ollama"
     openai_api_key: str | None = None
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_embedding_model: str = "text-embedding-3-small"
+    openai_base_url: str = embedding_budget.BASE_URL
+    openai_embedding_model: str = embedding_budget.MODEL
+    openai_embedding_budget_db: Annotated[Path | None, BeforeValidator(_off_means_none)] = None
+    openai_embedding_budget_mode: Annotated[
+        embedding_budget.BudgetMode | None, BeforeValidator(_off_means_none)
+    ] = None
+    openai_embedding_budget_usd: Annotated[Decimal | None, BeforeValidator(_off_means_none)] = None
     # Hugging Face Text Embeddings Inference (TEI) native API. TEI serves
     # `POST /embed` with `{"inputs": [...], "truncate": true}` and answers a
     # bare array of vectors. It takes no model field; the served model is
@@ -2071,6 +2079,31 @@ class Settings(BaseSettings):
         if self.embedding_provider == "openai" and not (self.openai_api_key or "").strip():
             raise ValueError(
                 "OPENAI_API_KEY is required when EMBEDDING_PROVIDER=openai"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_openai_embedding_budget(self) -> "Settings":
+        path = self.openai_embedding_budget_db
+        mode = self.openai_embedding_budget_mode
+        usd = self.openai_embedding_budget_usd
+        if path is None and mode is None and usd is None:
+            return self
+        if path is None or mode is None or usd is None:
+            raise ValueError(
+                "OPENAI_EMBEDDING_BUDGET_DB, OPENAI_EMBEDDING_BUDGET_MODE and "
+                "OPENAI_EMBEDDING_BUDGET_USD must be set together"
+            )
+        if not path.is_absolute():
+            raise ValueError("OPENAI_EMBEDDING_BUDGET_DB must be an absolute path")
+        embedding_budget.token_limit(usd)
+        if (
+            self.embedding_provider != "openai"
+            or self.openai_base_url.rstrip("/") != embedding_budget.BASE_URL
+            or self.openai_embedding_model != embedding_budget.MODEL
+        ):
+            raise ValueError(
+                "The embedding budget requires the standard OpenAI API and text-embedding-3-small"
             )
         return self
 

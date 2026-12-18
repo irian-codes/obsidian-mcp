@@ -1869,7 +1869,9 @@ bump.
   estimates every rewritten vector against PostgreSQL's 1 MiB tsvector limit
   and aborts, naming the row ids, if any would exceed it; any error during
   the rewrite also fails the whole migration naming the row id and SQLSTATE.
-  Nothing is committed, so the database is still at 034. **Under Kubernetes
+  The failed transaction rolls back to its starting revision. A single
+  step from 034 returns to 034. An upgrade from 030 in one transaction
+  returns to 030. **Under Kubernetes
   `Recreate` an abort is downtime**: the old pod is already gone and the new
   pod's `migrate` initContainer fails, so nothing serves until you revert the
   image digest.
@@ -1985,10 +1987,11 @@ bump.
   size retreat — edit the note, or run `make rebuild-tsvectors` — after which
   it has a title part and the size check applies to it; then run the
   statement again.
-- **If 035 fails anyway.** The database is still at 034: serve the previous
-  image (on Kubernetes, revert the digest), shorten the named note's body or
-  tags so that its vector is smaller, let the previous image re-index it,
-  and deploy again.
+- **If 035 fails anyway.** Check `alembic current` after rollback and
+  serve the image matching that revision (on Kubernetes, revert the digest).
+  For a size failure, shorten the named note's body or tags and let the
+  previous image re-index it before deploying again. Resolve any other
+  error by its SQLSTATE.
 - **Optional afterwards.** A tagged note that already had a title part keeps
   its body positions shifted by the old head's length; matching and
   single-part ranking are exact, and a cover spanning the tags and the body

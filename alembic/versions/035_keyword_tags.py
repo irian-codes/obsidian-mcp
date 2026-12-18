@@ -50,8 +50,9 @@ any row, SQLSTATE 54000 included, fails the whole migration with nothing
 committed and names the row's id and the SQLSTATE — never the path or any
 note text (the driver's message, which can carry the bound parameters, is
 not chained). A migration that succeeded left no tagged row untagged. The
-remedy is in `DEPLOYMENT.md`: the database is still at 034; serve the
-previous image, shorten the named note, let it re-index, deploy again.
+remedy is in `DEPLOYMENT.md`. Check the starting revision after rollback.
+For a size error, serve the matching image, shorten the named note and
+let it re-index before deploying again.
 
 ## Downgrade
 
@@ -228,6 +229,12 @@ class RowFailure(RuntimeError):
     SQLSTATE only — never the path, the bound parameters or note text."""
 
 
+_ROLLBACK_HINT = (
+    "Check the starting revision with `alembic current` after rollback "
+    "(034 for a single step, possibly earlier for a multi-step upgrade)."
+)
+
+
 def _row_failure(stage: str, row_id, exc: BaseException) -> RowFailure:
     code = _sqlstate(exc) or "unknown"
     hint = (
@@ -236,10 +243,10 @@ def _row_failure(stage: str, row_id, exc: BaseException) -> RowFailure:
     )
     return RowFailure(
         f"035 failed during the {stage} at notes_metadata id={row_id} "
-        f"(SQLSTATE {code}){hint}. Nothing has been committed: the database is "
-        "still at revision 034. Serve the previous image, shorten that note's "
-        "body or tags, let the previous image re-index it, then deploy again "
-        "(DEPLOYMENT.md, 'Upgrading across migration 035')."
+        f"(SQLSTATE {code}){hint}. Nothing has been committed. {_ROLLBACK_HINT} "
+        "Serve the matching image and resolve the error. For a size error, "
+        "shorten the note's body or tags and let it re-index before deploying "
+        "again (DEPLOYMENT.md, 'Upgrading across migration 035')."
     )
 
 
@@ -311,8 +318,8 @@ def preflight(bind, configs: list[str], rows) -> tuple[list[dict], int]:
             f"035 size preflight: {len(flagged)} tagged keyword vector(s) would "
             f"exceed PostgreSQL's 1 MiB tsvector limit once the tags part is "
             f"added (estimate over {PREFLIGHT_MAX_BYTES} bytes): notes_metadata "
-            f"id(s) {shown}. Nothing has been changed: the database is "
-            "still at revision 034. Serve the previous image, shorten each "
+            f"id(s) {shown}. Nothing has been changed. {_ROLLBACK_HINT} "
+            "Serve the matching image, shorten each "
             "named note's body or tags, let the previous image re-index it, "
             "then deploy again (DEPLOYMENT.md, 'Upgrading across migration 035')."
         )

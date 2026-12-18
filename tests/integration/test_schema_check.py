@@ -7738,13 +7738,14 @@ def all_vectors(url):
 
 
 def refuse_035(url, *, must_mention):
+    starting_revision = alembic_version(url)
     before = all_vectors(url)
     result = _harness.run_alembic(url, "upgrade", "head", dimensions=DIM, check=False)
     assert result.returncode != 0, "035 should have refused"
     combined = result.stdout + result.stderr
     for phrase in must_mention:
         assert phrase in combined, f"refusal did not mention {phrase!r}:\n{combined}"
-    assert alembic_version(url) == "034", "nothing should have been recorded"
+    assert alembic_version(url) == starting_revision, "nothing should have been recorded"
     assert all_vectors(url) == before, "nothing should have been written"
     return combined
 
@@ -7903,7 +7904,7 @@ def test_035_preflight_aborts_on_a_near_limit_row_before_writing():
         assert PREFLIGHT_MAX_035 < stored < SIZE_LIMIT_035
         combined = refuse_035(url, must_mention=[
             "035 size preflight: 1 tagged keyword vector(s)", "id(s) 2.",
-            "Nothing has been changed", "034",
+            "Nothing has been changed", "alembic current", "034 for a single step",
         ])
         assert "big.md" not in combined and "w0000001" not in combined
         # The remedy: shorten the note, let it be rewritten, deploy again.
@@ -7984,14 +7985,15 @@ def test_035_a_54000_row_fails_the_whole_rewrite_with_the_preflight_bypassed():
         assert all_vectors(url) == before
 
 
-def test_035_any_other_row_error_fails_the_whole_migration():
-    with throwaway_db("schema_035_row_error", revision="034") as url:
+@pytest.mark.parametrize("revision", ["030", "034"])
+def test_035_any_other_row_error_fails_the_whole_migration(revision):
+    with throwaway_db("schema_035_row_error", revision=revision) as url:
         insert_tagged_note(url, 1, "a.md", "Alpha", {}, ["hoa"], "body one")
         insert_tagged_note(url, 2, "b.md", "Beta", {}, ["hoa"], "body two")
         sql(url, """
             CREATE OR REPLACE FUNCTION refuse_beta() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-              IF NEW.id = 2 THEN
+              IF NEW.id = 2 AND length(ts_filter(NEW.content_tsvector, '{b}')) > 0 THEN
                 RAISE EXCEPTION 'synthetic failure' USING ERRCODE = 'P0001';
               END IF;
               RETURN NEW;
@@ -8000,7 +8002,7 @@ def test_035_any_other_row_error_fails_the_whole_migration():
         sql(url, "CREATE TRIGGER refuse_beta BEFORE UPDATE ON notes_metadata "
                  "FOR EACH ROW EXECUTE FUNCTION refuse_beta()")
         refuse_035(url, must_mention=["035 failed during the rewrite at notes_metadata id=2",
-                                      "SQLSTATE P0001", "still at revision 034"])
+                                      "SQLSTATE P0001", "alembic current", "multi-step upgrade"])
         sql(url, "DROP TRIGGER refuse_beta ON notes_metadata")
 
 

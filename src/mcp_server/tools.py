@@ -5830,6 +5830,10 @@ class MoveRewriteCapExceeded(Exception):
         )
 
 
+class MoveRewriteAmbiguousTarget(Exception):
+    """The indexer would discard part of a proposed link's filename."""
+
+
 class MoveRewriteHrefTooLong(Exception):
     """A generated Markdown path exceeds the link scanner's accepted bound.
 
@@ -5962,6 +5966,7 @@ def _rewrite_links_in_text(
         FULL_NOTE,
         MDLINK_HREF_MAX,
         apply_fence_mask,
+        normalize_target,
         resolve_target,
         scan_fences,
         scan_md_links,
@@ -6014,6 +6019,14 @@ def _rewrite_links_in_text(
         """
         return content[start:start + len(masked_slice)] == masked_slice
 
+    def _markdown_target(path: str) -> str | None:
+        # Extraction removes one extension. Resolution strips wiki syntax
+        # and a further .md. Reject a lossy match on either side of the move.
+        extracted = path.removesuffix(".md")
+        if normalize_target(extracted) != extracted or extracted.endswith(".md"):
+            return None
+        return extracted
+
     for m in _WIKILINK_REWRITE_RE.finditer(masked):
         target_raw = m.group("target")
         if not _unmasked_target(m.start("target"), target_raw):
@@ -6029,6 +6042,12 @@ def _rewrite_links_in_text(
             new_target = to_no_md + (".md" if target.endswith(".md") else "")
         else:
             new_target = to_stem
+        if (
+            normalize_target(new_target) != new_target
+            or "[" in new_target or "]" in new_target
+            or (new_target.endswith(".md") and not target.endswith(".md"))
+        ):
+            raise MoveRewriteAmbiguousTarget(source_path)
         embed_prefix = "!" if m.group("embed") else ""
         rest = _kept(m.start("rest"), m.group("rest") or "")
         rewrites.append((m.start(), m.end(), f"{embed_prefix}[[{new_target}{rest}]]"))
@@ -6043,11 +6062,9 @@ def _rewrite_links_in_text(
         decoded = unquote(href)
         if "\x00" in decoded or "\x00" in link.text:
             continue
-        # Resolver treats these as wiki delimiters, not filename characters.
-        # Do not introduce a rewrite to a different note after URL decoding.
-        if "#" in decoded or "|" in decoded:
+        target_for_resolve = _markdown_target(decoded)
+        if target_for_resolve is None:
             continue
-        target_for_resolve = decoded[:-3] if decoded.endswith(".md") else decoded
         if resolve_target(target_for_resolve, source_path, pre_move_index) != from_id:
             continue
         anchor = _kept(link.anchor_start, link.anchor)
@@ -6063,6 +6080,8 @@ def _rewrite_links_in_text(
         # cannot bind a root-level namesake after the move.
         if source_dir != "." and "/" in relative_target and not relative_target.startswith("../"):
             relative_target = "./" + relative_target
+        if _markdown_target(relative_target) is None:
+            raise MoveRewriteAmbiguousTarget(source_path)
         # Encode the filesystem path, including literal percent signs, so the
         # Markdown href stays valid and one URL decode names the same note.
         encoded_target = quote(relative_target, safe="/")
@@ -6626,6 +6645,14 @@ async def _move_note_locked(
                         f"(MAX_LINKS_PER_NOTE={e.cap}). Nothing was moved, "
                         "rewritten or reindexed. Move without rewrite_links and "
                         "update that note's links in batches instead.", "resource_limit")
+                    )
+                except MoveRewriteAmbiguousTarget as e:
+                    drop(read_target)
+                    return _body_refusal(
+                        f"Move aborted: a rewritten link in {e} could resolve to "
+                        "another note. Nothing was moved, rewritten or reindexed. "
+                        "Choose a destination without link delimiters, edge "
+                        "whitespace or repeated .md extensions.", "invalid_argument"
                     )
                 except MoveRewriteHrefTooLong as e:
                     # Like the rewrite-count cap, this is a whole-plan

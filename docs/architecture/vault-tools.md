@@ -1238,12 +1238,16 @@ would make extraction omit a previously indexed edge. Use a shorter destination,
 or move without `rewrite_links` and update links separately. The scanner's
 grammar and bound are unchanged.
 
-Decoded NUL hrefs and NUL labels are
-skipped, matching extraction. Decoded `#` or `|` in the path is also skipped:
-the shared resolver treats those as wiki delimiters and could otherwise
-rewrite a link to a different note. This conservatively leaves those hrefs
-unchanged; it does not fix their existing index/filename ambiguity. Native
-regressions live in `tests/test_move_encoded_markdown_links.py`.
+Decoded NUL hrefs and NUL labels are skipped, matching extraction. A Markdown
+href also stays untouched if resolution would strip part of its decoded
+filename. This includes literal `#` or `|`, edge whitespace and a second
+`.md` suffix. Extraction removes the first suffix and resolution can remove
+another, so a link to `Quarter.md.md` could appear to name `Quarter.md`.
+When the proposed rewrite would introduce such a target, preflight refuses
+the whole move with `invalid_argument` before changing files or index rows.
+Wiki rewrites similarly reject targets that lose filename characters to
+link syntax. Existing index ambiguities remain. The regression tests are
+in `tests/test_move_encoded_markdown_links.py`.
 
 **Extraction is bounded per note** at `MAX_LINKS_PER_NOTE` (10,000), applied in
 **document order** — the two extraction loops (wikilinks, then markdown links)

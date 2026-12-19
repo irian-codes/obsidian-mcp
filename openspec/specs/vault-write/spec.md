@@ -746,6 +746,12 @@ source, rather than published as a set of successful rewrites.
 - **WHEN** a rewrite in `Area/Source.md` points to `Area/Child/My Note.md` and `Child/My Note.md` also exists
 - **THEN** the generated href SHALL be `./Child/My%20Note.md` before its existing anchor and SHALL resolve to the intended descendant
 
+#### Scenario: The resolver would drop part of a rewritten filename
+
+- **WHEN** a Markdown repair would generate a path such as `Quarter%20%231.md` or `Quarter.md.md` that resolves to `Quarter.md`
+- **THEN** preflight SHALL refuse the move before changing files or the index
+- **AND** an existing href with a lossy match SHALL NOT be rewritten as a reference to its shorter namesake
+
 #### Scenario: Default leaves source-note bodies untouched
 
 - **WHEN** the client calls `move_note(from_path, to_path)` without

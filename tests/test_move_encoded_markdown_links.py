@@ -107,6 +107,22 @@ def test_nul_in_decoded_href_or_label_is_not_rewritten(href, label):
     assert tools._rewrite_links_in_text(body, OLD, NEW, SOURCE, _index()) == (body, 0)
 
 
+def test_repeated_extension_does_not_rewrite_the_wrong_incoming_link():
+    literal = "fixture/original/Target Space.md.md"
+    body = "[keep](../original/Target%20Space.md.md#Part)"
+    assert tools._rewrite_links_in_text(
+        body, OLD, NEW, SOURCE, _index((literal, 2))
+    ) == (body, 0)
+
+
+@pytest.mark.parametrize("name", ["Quarter #1.md", "Quarter|1.md", "Quarter.md.md", "Quarter .md"])
+@pytest.mark.parametrize("link", ["[move](Old.md#Part)", "[[Old#Part|move]]"])
+def test_rewrite_never_introduces_a_lossy_target(name, link):
+    index = build_vault_index([("Old.md", 1), ("Quarter.md", 2)])
+    with pytest.raises(tools.MoveRewriteAmbiguousTarget):
+        tools._rewrite_links_in_text(link, "Old.md", name, "src.md", index)
+
+
 def test_unrelated_same_basename_keeps_original_bytes():
     body = "[[Target Space#Details|local alias]]\n[local](./Target%20Space.md#A%25)\n"
     source = "fixture/other/Source.md"
@@ -199,14 +215,16 @@ def test_generated_href_checks_exact_scanner_boundary(extra, anchor):
         ) == 1
 
 
-@pytest.mark.parametrize("destination", [
-    _boundary_destination(1),
-    "/".join(["文" * 80] * 3 + ["Moved.md"]),
+@pytest.mark.parametrize("destination,code", [
+    (_boundary_destination(1), "resource_limit"),
+    ("/".join(["文" * 80] * 3 + ["Moved.md"]), "resource_limit"),
+    ("Quarter #1.md", "invalid_argument"),
+    ("Quarter.md.md", "invalid_argument"),
 ])
-async def test_oversized_generated_href_aborts_before_filesystem_or_database_mutation(
-    monkeypatch, tmp_path, destination
+async def test_invalid_generated_href_aborts_before_filesystem_or_database_mutation(
+    monkeypatch, tmp_path, destination, code
 ):
-    # A valid self rewrite is planned before the oversized incoming rewrite.
+    # For long paths a valid self rewrite precedes the oversized incoming rewrite.
     # Refusing only that source after committing would already be too late.
     originals = {"Old.md": b"[self](Old.md#Self)\n", "src.md": b"[move](Old.md#Incoming)\n"}
     for path, content in originals.items():
@@ -266,13 +284,17 @@ async def test_oversized_generated_href_aborts_before_filesystem_or_database_mut
         current_permission.reset(permission)
 
     assert isinstance(result, BodyOutcome)
-    assert result.refusal.code == "resource_limit"
+    assert result.refusal.code == code
     assert result.disposition == "refused"
     assert "Move aborted" in result
-    assert "src.md" in result
-    assert f"MDLINK_HREF_MAX={MDLINK_HREF_MAX}" in result
+    if code == "resource_limit":
+        assert "src.md" in result
+        assert f"MDLINK_HREF_MAX={MDLINK_HREF_MAX}" in result
+        assert planned_sources == [("Old.md", 1)]
+    else:
+        assert "Old.md" in result and "another note" in result
+        assert planned_sources == []
     assert "Nothing was moved, rewritten or reindexed" in result
-    assert planned_sources == [("Old.md", 1)]
     assert len(statements) == 3 and all(statement.is_select for statement in statements)
     assert commits == []
     assert mutation_calls == []

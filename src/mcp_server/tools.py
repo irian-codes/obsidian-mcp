@@ -5982,8 +5982,8 @@ def _rewrite_links_in_text(
     # A bare stem can silently bind to a different file on the next scan,
     # especially a file in the linking note's own folder.
     namesake = any(
-        note_id != from_id
-        for _, note_id in pre_move_index.get("stems", {}).get(to_stem, ())
+        note_id != from_id and path != to_rel
+        for path, note_id in pre_move_index.get("stems", {}).get(to_stem, ())
     )
 
     # `FULL_NOTE`: `content` is the source note's raw bytes, frontmatter block

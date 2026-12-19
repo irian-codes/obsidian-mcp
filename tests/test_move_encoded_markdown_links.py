@@ -136,6 +136,24 @@ def test_rewrite_never_introduces_a_lossy_target(name, link):
         tools._rewrite_links_in_text(link, "Old.md", name, "src.md", index)
 
 
+@pytest.mark.parametrize(("source", "destination", "namesake", "body"), [
+    ("A/Link.md", "B/New.md", "A/New.md", "[[Old]] ![[Old#Part|alias]]"),
+    ("A/Link.md", "New.md", "A/New.md", "[[Old]] ![[Old#Part|alias]]"),
+    ("Link.md", "New.md", "A/New.md", "[[Old]] [alias](A/Old.md#Part)"),
+    ("A/Link.md", "B/Old.md", "A2/Old.md", "[[Old]]"),
+])
+def test_move_around_namesake_resolves_to_moved_note(source, destination, namesake, body):
+    old = "A/Old.md"
+    before = build_vault_index([(old, 1), (namesake, 2)])
+    after = build_vault_index([(destination, 1), (namesake, 2)])
+    count = len(extract_links(body))
+    result, rewritten = tools._rewrite_links_in_text(body, old, destination, source, before)
+    assert rewritten == count
+    assert [resolve_target(link.target, source, after) for link in extract_links(result)] == [1] * count
+    if "alias" in body:
+        assert "alias" in result and "#Part" in result
+
+
 def test_unrelated_same_basename_keeps_original_bytes():
     body = "[[Target Space#Details|local alias]]\n[local](./Target%20Space.md#A%25)\n"
     source = "fixture/other/Source.md"

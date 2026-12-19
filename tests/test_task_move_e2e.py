@@ -428,6 +428,53 @@ def test_strict_destination_parent_rename_stops_source_removal(world, monkeypatc
     assert read(world, "Archived/Money.md") == MOVED_MONEY
 
 
+@pytest.mark.parametrize("replacement", [False, True])
+def test_strict_source_parent_rename_after_insert_leaves_both_copies(world, monkeypatch, replacement):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    src, dst = "Current/Inbox.md", "Projects/Money.md"
+    write(world, src, INBOX)
+    write(world, dst, MONEY)
+    record = tools._record_note_events
+
+    async def rename_source(uid, events):
+        await record(uid, events)
+        if (world.root / "Current/Inbox.md").exists() and not (world.root / "Archive").exists():
+            (world.root / "Current").rename(world.root / "Archive")
+            if replacement:
+                write(world, src, INBOX)
+
+    monkeypatch.setattr(tools, "_record_note_events", rename_source)
+    out = run(tools.move_task_impl(src, key_of(TASK), dst,
+                                   expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
+    assert code_of(out) == "task_move_incomplete" and "stop and report" in out
+    assert payload_of(out)["reason"] == "concurrent_write"
+    assert read(world, "Archive/Inbox.md") == INBOX
+    assert (world.root / src).exists() is replacement
+    if replacement:
+        assert read(world, src) == INBOX
+    assert read(world, dst) == MOVED_MONEY
+    assert order(world) == [("refresh", dst), ("event", dst)]
+
+
+def test_strict_destination_parent_replaced_before_insert_writes_nothing(world, monkeypatch):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    key = setup_pair(world)
+    src, dst = "Inbox.md", "Projects/Money.md"
+    original = tools.task_write.plan_move
+
+    def replace_parent(*args):
+        plan = original(*args)
+        (world.root / "Projects").rename(world.root / "Archive")
+        write(world, dst, MONEY)
+        return plan
+
+    monkeypatch.setattr(tools.task_write, "plan_move", replace_parent)
+    out = run(tools.move_task_impl(src, key, dst, expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
+    assert code_of(out) == "concurrent_write" and payload_of(out)["path"] == dst
+    assert read(world, "Archive/Money.md") == read(world, dst) == MONEY
+    assert read(world, src) == INBOX and world.events == []
+
+
 def test_strict_uncertain_destination_publication_does_not_suggest_replay(world, monkeypatch):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     key = setup_pair(world)

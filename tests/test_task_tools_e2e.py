@@ -229,6 +229,26 @@ def test_a_read_only_credential_is_refused_and_nothing_is_written(world):
 # ── the write path, end to end over a real file ─────────────────────────────
 
 
+def test_required_mode_rechecks_task_parent_after_planning(world, monkeypatch):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    original = "- [ ] Send invoice\n"
+    path = "Current/Alpha.md"
+    write(world, path, original)
+    confirm = tools._confirmed_publication
+
+    async def replace_parent(*args, **kwargs):
+        (world.root / "Current").rename(world.root / "Archive")
+        write(world, path, original)
+        return await confirm(*args, **kwargs)
+
+    monkeypatch.setattr(tools, "_confirmed_publication", replace_parent)
+    out = run(tools.complete_task_impl(path, key_of("- [ ] Send invoice"),
+                                       expected_hash=content_hash_for_bytes(original.encode())))
+    assert code_of(out) == "concurrent_write"
+    assert read(world, "Archive/Alpha.md") == read(world, path) == original
+    assert world.events == []
+
+
 def test_complete_task_writes_refreshes_then_records_the_event(world):
     note = "# Inbox\n- [ ] Send invoice 📅 2026-11-10\n- [ ] Other\n"
     write(world, "Projects/Alpha.md", note)

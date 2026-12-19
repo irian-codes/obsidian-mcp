@@ -741,6 +741,12 @@ cannot all be rewritten without one replacement destroying another's span,
 the whole move SHALL be refused before any rename or write, naming that
 source, rather than published as a set of successful rewrites.
 
+#### Scenario: A bare wikilink could resolve to a namesake after a move
+
+- **WHEN** a note in `A/` links to `A/Old.md` as `[[Old]]`, `A/New.md` exists and `A/Old.md` moves to `B/New.md` with link repair
+- **THEN** the repaired link SHALL resolve to `B/New.md` and preserve any anchor, alias and embed marker
+- **AND** for a destination of `New.md` at the vault root it SHALL resolve to the root file
+
 #### Scenario: An encoded descendant Markdown link has a root namesake
 
 - **WHEN** a rewrite in `Area/Source.md` points to `Area/Child/My Note.md` and `Child/My Note.md` also exists

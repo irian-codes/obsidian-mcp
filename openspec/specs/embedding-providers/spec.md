@@ -13,6 +13,11 @@ For a configured standard OpenAI Small or Large embedding allowance, each attemp
 - **THEN** previous charges SHALL retain their original value and each attempt SHALL be charged at its own rate, rounding cost up
 - **AND** unverified prices, mismatched response models and wrong vector dimensions SHALL NOT produce usable vectors or release reserved funds
 
+#### Scenario: A full-width response cannot support cosine distance
+
+- **WHEN** a guarded query or document response has the expected model and width but a zero or non-finite squared norm at float32 precision
+- **THEN** the provider SHALL reject the response and retain the reservation before any vector can be used or certified
+
 #### Scenario: A document exceeds the remaining allowance
 
 - **WHEN** its first batch fits but the combined bound for outstanding inputs exceeds the available allowance

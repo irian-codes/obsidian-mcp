@@ -142,7 +142,7 @@ def _usage(tokens, model=budget.SMALL):
 
 def _response(inputs, usage):
     return httpx.Response(200, json={
-        "data": [{"index": n, "embedding": [0.0]} for n in range(len(inputs))],
+        "data": [{"index": n, "embedding": [1.0]} for n in range(len(inputs))],
         **usage,
     })
 
@@ -191,9 +191,9 @@ async def test_query_and_index_batches_share_reservations_then_reconcile(configu
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake_provider)) as client:
         monkeypatch.setattr(embeddings, "_openai_client", lambda: client)
-        assert await embeddings.get_embedding("q", kind="query") == [0.0]
+        assert await embeddings.get_embedding("q", kind="query") == [1.0]
         assert _spent(path) == 1
-        assert await embeddings.get_embeddings_batch(["abc", "def"], kind="document") == [[0.0], [0.0]]
+        assert await embeddings.get_embeddings_batch(["abc", "def"], kind="document") == [[1.0], [1.0]]
         assert _spent(path) == 3
         with pytest.raises(budget.EmbeddingBudgetError, match="Keyword search"):
             await embeddings.get_embedding("abc", kind="query")
@@ -278,7 +278,7 @@ async def test_each_retry_reserves_and_keeps_uncertain_attempt(configured, monke
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake_provider)) as client:
         monkeypatch.setattr(embeddings, "_openai_client", lambda: client)
-        assert await embeddings.get_embeddings_batch(["abcd"], kind="document") == [[0.0]]
+        assert await embeddings.get_embeddings_batch(["abcd"], kind="document") == [[1.0]]
         with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
             await embeddings.get_embeddings_batch(["abcd"], kind="document")
     assert attempts == 2
@@ -315,7 +315,7 @@ async def test_invalid_usage_never_releases_the_reservation(configured, monkeypa
     transport = httpx.MockTransport(lambda request: _response(["abcd"], usage))
     async with httpx.AsyncClient(transport=transport) as client:
         monkeypatch.setattr(embeddings, "_openai_client", lambda: client)
-        assert await embeddings.get_embeddings_batch(["abcd"], kind="document") == [[0.0]]
+        assert await embeddings.get_embeddings_batch(["abcd"], kind="document") == [[1.0]]
     assert _spent(path) == 4
 
 
@@ -486,12 +486,17 @@ async def test_large_retries_and_queries_use_the_same_rate(configured, monkeypat
 
 
 @pytest.mark.parametrize("kind", ["query", "document"])
-@pytest.mark.parametrize("model,vector", [
-    (budget.SMALL, [0.5]), (None, [0.5]), (budget.LARGE, [0.5, 0.6]), (budget.LARGE, [True]),
+@pytest.mark.parametrize("model,vector,width", [
+    (budget.SMALL, [0.5], 1), (None, [0.5], 1), (budget.LARGE, [0.5, 0.6], 1),
+    (budget.LARGE, [True], 1),
+    pytest.param(budget.LARGE, [0.0] * 3072, 3072, id="zero"),
+    pytest.param(budget.LARGE, [1e-60] * 3072, 3072, id="underflow"),
+    pytest.param(budget.LARGE, [1e30] * 3072, 3072, id="overflow"),
 ])
-async def test_bad_vector_or_model_is_not_used_or_refunded(configured, monkeypatch, model, vector, kind):
+async def test_bad_vector_or_model_is_not_used_or_refunded(configured, monkeypatch, model, vector, width, kind):
     path = configured(100)
     monkeypatch.setattr(settings, "openai_embedding_model", budget.LARGE)
+    monkeypatch.setattr(settings, "embedding_dimensions", width)
     monkeypatch.setattr(settings, "embedding_query_instruction", "")
     body = {"data": [{"index": 0, "embedding": vector}], **_usage(1, model)}
     provider = Mock(return_value=httpx.Response(200, json=body))

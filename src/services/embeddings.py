@@ -1580,6 +1580,21 @@ def _input_token_bound(inputs: list[str]) -> int:
     return sum(max(1, len(item.encode("utf-8"))) for item in inputs)
 
 
+def _usable_openai_vector(vector: object, dimensions: int) -> bool:
+    """A guarded vector must support cosine search at pgvector's float32 precision."""
+    if not isinstance(vector, list) or len(vector) != dimensions or not all(
+        _vector_number_ok(value) for value in vector
+    ):
+        return False
+    import numpy as np
+
+    # A finite JSON number can still underflow or overflow during storage
+    # or when the index computes the squared norm.
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        stored = np.asarray(vector, dtype=np.float32)
+        return 0 < float(stored @ stored) < math.inf
+
+
 DocumentStage = Literal["reserve", "submit"]
 DocumentCheck = Callable[[DocumentStage], Awaitable[None]]
 
@@ -1664,9 +1679,8 @@ class OpenAIProvider:
                 )
             if budget is not None and reservation is not None:
                 if data.get("model") != budget.model or any(
-                    not isinstance(vector, list) or len(vector) != payload["dimensions"]
-                    or not all(_vector_number_ok(v) for v in vector)
-                    for vector in (row.get("embedding") for row in rows)
+                    not _usable_openai_vector(row.get("embedding"), payload["dimensions"])
+                    for row in rows
                 ):
                     raise embedding_budget.EmbeddingBudgetError(
                         "OpenAI embedding model or vector did not match the request. "

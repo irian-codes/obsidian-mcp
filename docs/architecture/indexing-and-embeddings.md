@@ -403,7 +403,9 @@ model- and price-qualified IDs so a late reply can only reduce its own
 charge. Both models share one balance, including during a switch back
 to the previous Small-only build. No schema conversion or re-enrollment
 is required. Guarded requests reject mismatched response models, wrong
-vector widths and non-finite elements. An explicit provider spend or
+vector widths, non-finite elements and squared norms that become zero or
+non-finite at float32 precision. A rejected vector cannot certify a note
+or release the reservation. An explicit provider spend or
 credit refusal pauses this pass without the ordinary rate-limit retries.
 
 Stop the old writers before changing the model. Apply any pending schema

@@ -5,7 +5,13 @@ How the server turns text into vectors: a pluggable provider (Ollama, an OpenAI-
 ## Requirements
 ### Requirement: Opt-in shared OpenAI allowance
 
-For a configured standard OpenAI small embedding allowance, each attempt SHALL reserve its maximum input cost in the active shared ledger before transmission. Without verifiable enrollment or capacity the request SHALL be refused locally. Only consistent returned usage SHALL reduce a reservation. The weekly mode SHALL renew at Monday midnight in Europe/Madrid without rollover. Switching to weekly SHALL permanently retire migration spending.
+For a configured standard OpenAI Small or Large embedding allowance, each attempt SHALL reserve its maximum input cost in the active shared ledger before transmission. Without verifiable enrollment or capacity the request SHALL be refused locally. Only consistent returned usage SHALL reduce a reservation. The weekly mode SHALL renew at Monday midnight in Europe/Madrid without rollover. Switching to weekly SHALL permanently retire migration spending.
+
+#### Scenario: Two model prices share an allowance
+
+- **WHEN** a worker switches models or another worker uses the same ledger at a different approved rate
+- **THEN** previous charges SHALL retain their original value and each attempt SHALL be charged at its own rate, rounding cost up
+- **AND** unverified prices, mismatched response models and wrong vector dimensions SHALL NOT produce usable vectors or release reserved funds
 
 #### Scenario: A document exceeds the remaining allowance
 

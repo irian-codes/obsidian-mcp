@@ -1,4 +1,4 @@
-"""Durable admission control for the standard OpenAI small embedding model."""
+"""Durable admission control for the standard OpenAI embedding models."""
 
 import argparse
 import logging
@@ -16,10 +16,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 logger = logging.getLogger(__name__)
 
 BudgetMode = Literal["migration", "weekly"]
-MODEL = "text-embedding-3-small"
+SMALL = "text-embedding-3-small"
+LARGE = "text-embedding-3-large"
+CENTS_PER_MILLION = {SMALL: 2, LARGE: 13}
 BASE_URL = "https://api.openai.com/v1"
-# $0.02 per million input tokens is exactly $1 per 50 million input tokens.
-_TOKENS_PER_DOLLAR = 50_000_000
+# Keep v2's unit ($0.00000002, one original Small token) for both models.
+# Existing limits, charges and in-flight reservations need no conversion.
+_UNITS_PER_DOLLAR = 50_000_000
 _APPLICATION_ID = 0x4F4D4542  # "OMEB"
 _SCHEMA_VERSION = 2
 
@@ -45,15 +48,15 @@ CREATE TABLE reservations (
 """
 
 
-def token_limit(amount: Decimal) -> int:
-    """Convert USD to whole tokens, rounding the allowance down."""
+def allowance_units(amount: Decimal) -> int:
+    """Convert USD to ledger units, rounding the allowance down."""
     if not amount.is_finite() or not Decimal("0.00000002") <= amount < Decimal("200000000000"):
         raise ValueError("OPENAI_EMBEDDING_BUDGET_USD is outside the ledger's supported range")
     numerator, denominator = amount.as_integer_ratio()
-    tokens = numerator * _TOKENS_PER_DOLLAR // denominator
-    if not 0 < tokens <= 2**63 - 1:
+    units = numerator * _UNITS_PER_DOLLAR // denominator
+    if not 0 < units <= 2**63 - 1:
         raise ValueError("OPENAI_EMBEDDING_BUDGET_USD is outside the ledger's supported range")
-    return tokens
+    return units
 
 
 def init_ledger(path: Path, allowances: dict[BudgetMode, int]) -> None:
@@ -86,14 +89,21 @@ class EmbeddingBudgetError(RuntimeError):
     """The provider cannot safely make an outbound request."""
 
 
+def charge_units(model: str, tokens: int) -> int:
+    """Round up per request. An odd Large token count costs one extra $0.00000001."""
+    if model not in CENTS_PER_MILLION:
+        raise EmbeddingBudgetError("OpenAI embedding price could not be verified.")
+    return (tokens * CENTS_PER_MILLION[model] + 1) // 2
+
+
 def _weekly_period() -> str:
     local = datetime.now(timezone.utc).astimezone(ZoneInfo("Europe/Madrid"))
     monday = local.date() - timedelta(days=local.weekday())
     return f"weekly:{monday.isoformat()}"
 
 
-def _actual_usage(data: dict, upper_tokens: int) -> int | None:
-    if data.get("model") != MODEL:
+def _actual_usage(data: dict, upper_tokens: int, model: str) -> int | None:
+    if data.get("model") != model:
         return None
     usage = data.get("usage")
     if not isinstance(usage, dict):
@@ -139,11 +149,21 @@ class BudgetLedger:
     path: Path
     mode: BudgetMode
     limit: int
+    model: str = SMALL
 
-    def reserve(self, upper_tokens: int, *, following_tokens: int = 0) -> str:
+    def _key(self, reservation_id: str) -> str:
+        # Legacy unqualified IDs always refer to Small at 2 cents/million.
+        # A late reply can only release a reservation at its original rate.
+        price = CENTS_PER_MILLION[self.model]
+        if self.model == SMALL and price == 2:
+            return reservation_id
+        return f"{self.model}@{price}:{reservation_id}"
+
+    def reserve(self, upper_tokens: int, *, following_units: int = 0) -> str:
         # Even an empty input is charged at least one token if its outcome is
         # uncertain. The byte bound covers any nonempty text sent to this model.
         upper_tokens = max(1, upper_tokens)
+        cost = charge_units(self.model, upper_tokens)
         reservation_id = uuid4().hex
         with _transaction(self.path) as db:
             allowance = db.execute(
@@ -160,7 +180,7 @@ class BudgetLedger:
                 "SELECT spent, warned FROM periods WHERE period=?", (period,)
             ).fetchone()
             spent, warned = row if row is not None else (0, 0)
-            if upper_tokens + max(0, following_tokens) > self.limit - spent:
+            if cost + max(0, following_units) > self.limit - spent:
                 renewal = (
                     " It renews Monday at midnight in Europe/Madrid."
                     if self.mode == "weekly" else ""
@@ -170,7 +190,7 @@ class BudgetLedger:
                     f"operation.{renewal} Keyword search is available."
                 )
 
-            spent += upper_tokens
+            spent += cost
             warn = self.mode == "weekly" and not warned and spent >= (self.limit + 1) // 2
             db.execute(
                 """
@@ -180,7 +200,8 @@ class BudgetLedger:
                 (period, spent, int(warn or warned)),
             )
             db.execute(
-                "INSERT INTO reservations VALUES (?, ?, ?)", (reservation_id, period, upper_tokens)
+                "INSERT INTO reservations VALUES (?, ?, ?)",
+                (self._key(reservation_id), period, upper_tokens),
             )
         # Commit before either the warning or permission to issue the request.
         if warn:
@@ -188,21 +209,25 @@ class BudgetLedger:
         return reservation_id
 
     def reconcile(self, reservation_id: str, data: dict, upper_tokens: int) -> None:
-        actual = _actual_usage(data, max(1, upper_tokens))
+        upper_tokens = max(1, upper_tokens)
+        actual = _actual_usage(data, upper_tokens, self.model)
         if actual is None:
             return
         try:
             with _transaction(self.path) as db:
                 row = db.execute(
-                    "SELECT period, upper_tokens FROM reservations WHERE id=?", (reservation_id,)
+                    "SELECT period, upper_tokens FROM reservations WHERE id=?", (self._key(reservation_id),)
                 ).fetchone()
                 if row is None:
                     return
                 period, reserved = row
+                if reserved != upper_tokens:
+                    return
+                refund = charge_units(self.model, reserved) - charge_units(self.model, actual)
                 db.execute(
-                    "UPDATE periods SET spent=spent-? WHERE period=?", (reserved - actual, period)
+                    "UPDATE periods SET spent=spent-? WHERE period=?", (refund, period)
                 )
-                db.execute("DELETE FROM reservations WHERE id=?", (reservation_id,))
+                db.execute("DELETE FROM reservations WHERE id=?", (self._key(reservation_id),))
         except EmbeddingBudgetError:
             # Authorization was already committed. Keeping the full reservation
             # is safe, and the valid vectors can still be used.
@@ -228,7 +253,7 @@ def _main() -> None:
             "weekly": args.weekly_usd,
         }
         init_ledger(args.path, {
-            mode: token_limit(amount) for mode, amount in amounts.items() if amount is not None
+            mode: allowance_units(amount) for mode, amount in amounts.items() if amount is not None
         })
     except (OSError, sqlite3.Error, ValueError, EmbeddingBudgetError) as exc:
         parser.error(str(exc))

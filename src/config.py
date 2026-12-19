@@ -750,7 +750,7 @@ class Settings(BaseSettings):
     embedding_provider: Literal["ollama", "openai", "tei"] = "ollama"
     openai_api_key: str | None = None
     openai_base_url: str = embedding_budget.BASE_URL
-    openai_embedding_model: str = embedding_budget.MODEL
+    openai_embedding_model: str = embedding_budget.SMALL
     openai_embedding_budget_db: Annotated[Path | None, BeforeValidator(_off_means_none)] = None
     openai_embedding_budget_mode: Annotated[
         embedding_budget.BudgetMode | None, BeforeValidator(_off_means_none)
@@ -2096,14 +2096,14 @@ class Settings(BaseSettings):
             )
         if not path.is_absolute():
             raise ValueError("OPENAI_EMBEDDING_BUDGET_DB must be an absolute path")
-        embedding_budget.token_limit(usd)
+        embedding_budget.allowance_units(usd)
         if (
             self.embedding_provider != "openai"
             or self.openai_base_url.rstrip("/") != embedding_budget.BASE_URL
-            or self.openai_embedding_model != embedding_budget.MODEL
+            or self.openai_embedding_model not in embedding_budget.CENTS_PER_MILLION
         ):
             raise ValueError(
-                "The embedding budget requires the standard OpenAI API and text-embedding-3-small"
+                "The embedding budget requires the standard OpenAI API and a priced embedding model"
             )
         return self
 

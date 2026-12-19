@@ -136,8 +136,8 @@ def test_weekly_uses_madrid_mondays_and_migration_never_resets(tmp_path, monkeyp
         one_off.reserve(1)
 
 
-def _usage(tokens):
-    return {"model": budget.MODEL, "usage": {"prompt_tokens": tokens, "total_tokens": tokens}}
+def _usage(tokens, model=budget.SMALL):
+    return {"model": model, "usage": {"prompt_tokens": tokens, "total_tokens": tokens}}
 
 
 def _response(inputs, usage):
@@ -154,7 +154,8 @@ def configured(tmp_path, monkeypatch):
         "embedding_provider": "openai",
         "openai_api_key": "test-key",
         "openai_base_url": budget.BASE_URL,
-        "openai_embedding_model": budget.MODEL,
+        "openai_embedding_model": budget.SMALL,
+        "embedding_dimensions": 1,
         "openai_embedding_budget_db": path,
         "openai_embedding_budget_mode": "migration",
         "embedding_query_instruction": "é",
@@ -302,13 +303,12 @@ async def test_retry_cannot_post_when_only_first_attempt_fits(configured, monkey
 
 
 @pytest.mark.parametrize("usage", [
-    {},
+    {"model": budget.SMALL},
     _usage(0),
     _usage(True),
     _usage(1.0),
     _usage(5),
-    {**_usage(1), "model": "another-model"},
-    {"model": budget.MODEL, "usage": {"prompt_tokens": 1, "total_tokens": 2}},
+    {"model": budget.SMALL, "usage": {"prompt_tokens": 1, "total_tokens": 2}},
 ])
 async def test_invalid_usage_never_releases_the_reservation(configured, monkeypatch, usage):
     path = configured(4)
@@ -392,6 +392,118 @@ def test_config_refuses_partial_or_unpriced_mode(tmp_path, overrides):
     }
     with pytest.raises(ValidationError, match="(?i)(embedding budget|EMBEDDING_BUDGET)"):
         Settings(**(fields | overrides))
+
+
+def test_mixed_models_preserve_v2_charges_and_cannot_release_another_rate(tmp_path):
+    path = tmp_path / "ledger"
+    budget.init_ledger(path, {"migration": 100})
+    small = budget.BudgetLedger(path, "migration", 100)
+    large = budget.BudgetLedger(path, "migration", 100, budget.LARGE)
+    original = small.reserve(35)
+    current = large.reserve(10)
+    assert _spent(path) == 100
+    with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
+        small.reserve(1)
+    small.reconcile(current, _usage(1), 10)
+    large.reconcile(original, _usage(1, budget.LARGE), 35)
+    large.reconcile(current, _usage(1), 10)
+    large.reconcile(current, _usage(1, budget.LARGE), 11)
+    assert _spent(path) == 100
+    # A late Small reply, then a late Large reply with an odd token count.
+    small.reconcile(original, _usage(5), 35)
+    large.reconcile(current, _usage(3, budget.LARGE), 10)
+    large.reconcile(current, _usage(3, budget.LARGE), 10)
+    assert _spent(path) == 5 + 20
+    budget.BudgetLedger(path, "migration", 100).reserve(75)
+    assert _spent(path) == 100
+
+
+def test_large_weekly_limit_rounds_down_and_warns_once(tmp_path, caplog):
+    path = tmp_path / "ledger"
+    limit = budget.allowance_units(Decimal("0.20"))
+    budget.init_ledger(path, {"weekly": limit})
+    ledger = budget.BudgetLedger(path, "weekly", limit, budget.LARGE)
+    ledger.reserve(769_230)
+    assert "reached 50%" not in caplog.text
+    ledger.reserve(1)
+    ledger.reserve(769_230)
+    assert caplog.text.count("reached 50%") == 1
+    with pytest.raises(budget.EmbeddingBudgetError, match="Monday"):
+        ledger.reserve(1)
+
+
+def test_concurrent_models_cannot_exceed_one_limit(tmp_path):
+    path = tmp_path / "usage.sqlite3"
+    budget.init_ledger(path, {"migration": 13})
+    small = budget.BudgetLedger(path, "migration", 13)
+    large = budget.BudgetLedger(path, "migration", 13, budget.LARGE)
+    with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as workers:
+        calls = [workers.submit(ledger.reserve, 2) for ledger in (small, large)]
+        errors = [call.exception(timeout=15) for call in calls]
+    assert errors.count(None) == 1
+    assert sum(isinstance(e, budget.EmbeddingBudgetError) for e in errors) == 1
+    assert _spent(path) == (2 if errors[0] is None else 13)
+
+
+async def test_large_multibatch_rounds_each_slice_before_first_purchase(configured, monkeypatch):
+    configured(20)
+    monkeypatch.setattr(settings, "openai_embedding_model", budget.LARGE)
+    monkeypatch.setattr(embeddings.OpenAIProvider, "OPENAI_BATCH_LIMIT", 1)
+    provider = Mock(side_effect=AssertionError("partial work"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        monkeypatch.setattr(embeddings, "_openai_client", lambda: client)
+        with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
+            await embeddings.get_embeddings_batch(["a", "b", "c"], kind="document")
+    provider.assert_not_called()
+
+
+async def test_large_retries_and_queries_use_the_same_rate(configured, monkeypatch):
+    path = configured(70)
+    monkeypatch.setattr(settings, "openai_embedding_model", budget.LARGE)
+    monkeypatch.setattr(settings, "embedding_dimensions", 3072)
+    attempts = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        assert payload["dimensions"] == 3072 and payload["model"] == budget.LARGE
+        attempts.append(payload["input"])
+        if len(attempts) == 1:
+            return httpx.Response(500)
+        return httpx.Response(200, json={
+            "data": [{"index": 0, "embedding": [0.125] * 3072}],
+            **_usage(1, budget.LARGE),
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(embeddings, "_openai_client", lambda: client)
+        assert len(await embeddings.get_embedding("q", kind="query")) == 3072
+        assert _spent(path) == 20 + 7
+        assert len((await embeddings.get_embeddings_batch(["abc"], kind="document"))[0]) == 3072
+        assert _spent(path) == 20 + 7 + 7
+        with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
+            await embeddings.get_embeddings_batch(["abcdef"], kind="document")
+    assert attempts == [["éq"], ["éq"], ["abc"]]
+
+
+@pytest.mark.parametrize("kind", ["query", "document"])
+@pytest.mark.parametrize("model,vector", [
+    (budget.SMALL, [0.5]), (None, [0.5]), (budget.LARGE, [0.5, 0.6]), (budget.LARGE, [True]),
+])
+async def test_bad_vector_or_model_is_not_used_or_refunded(configured, monkeypatch, model, vector, kind):
+    path = configured(100)
+    monkeypatch.setattr(settings, "openai_embedding_model", budget.LARGE)
+    monkeypatch.setattr(settings, "embedding_query_instruction", "")
+    body = {"data": [{"index": 0, "embedding": vector}], **_usage(1, model)}
+    provider = Mock(return_value=httpx.Response(200, json=body))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        monkeypatch.setattr(embeddings, "_openai_client", lambda: client)
+        with pytest.raises(budget.EmbeddingBudgetError, match="model or vector"):
+            if kind == "query":
+                await embeddings.get_embedding("abc", kind="query")
+            else:
+                await embeddings.get_embeddings_batch(["abc"], kind="document")
+    provider.assert_called_once()
+    assert _spent(path) == 20
 
 
 @pytest.mark.parametrize("code", [

@@ -61,7 +61,6 @@ pytestmark = [
 ]
 
 DIM = int(settings.embedding_dimensions)
-REAL_BATCH = embeddings_service.get_embeddings_batch
 
 EXCLUDED = "Private/A.md"
 INCLUDED = "Public/A.md"
@@ -213,13 +212,12 @@ def guarded_openai(vault, monkeypatch, tmp_path):
         "openai_embedding_budget_usd": Decimal("1.00"),
     }.items():
         monkeypatch.setattr(settings, key, value)
-    monkeypatch.setattr(embeddings_service, "get_embeddings_batch", REAL_BATCH)
     monkeypatch.setattr(embeddings_service, "get_provider", embeddings_service.OpenAIProvider)
     monkeypatch.setattr(embeddings_service.OpenAIProvider, "BASE_DELAY", 0)
     return ledger
 
 
-@pytest.mark.parametrize("when", ["preparation", "retry", "next_batch"])
+@pytest.mark.parametrize("when", ["preparation", "reservation", "retry", "next_batch"])
 async def test_exclusion_rechecked_before_each_post(
     sessionmaker, vault, guarded_openai, monkeypatch, when
 ):
@@ -233,6 +231,16 @@ async def test_exclusion_rechecked_before_each_post(
             return reusable
 
         monkeypatch.setattr(embeddings_service, "_lookup_reusable_vectors", move_after_lookup)
+    if when == "reservation":
+        run_in_thread = embeddings_service.asyncio.to_thread
+
+        async def move_before_reservation_returns(fn, *args, **kwargs):
+            result = await run_in_thread(fn, *args, **kwargs)
+            if getattr(fn, "__func__", None) is embedding_budget.BudgetLedger.reserve:
+                await move_with_the_tool(vault, INCLUDED, EXCLUDED)
+            return result
+
+        monkeypatch.setattr(embeddings_service.asyncio, "to_thread", move_before_reservation_returns)
     if when == "next_batch":
         chunks = [embeddings_service.ChunkSpec(s, (), 0) for s in ("first", "second")]
         monkeypatch.setattr(embeddings_service.OpenAIProvider, "OPENAI_BATCH_LIMIT", 1)
@@ -242,7 +250,7 @@ async def test_exclusion_rechecked_before_each_post(
 
     async def responder(request):
         calls.append(request)
-        if when == "preparation" or len(calls) > 1:
+        if when in ("preparation", "reservation") or len(calls) > 1:
             pytest.fail("A moved note reached the provider")
         await move_with_the_tool(vault, INCLUDED, EXCLUDED)
         if when == "retry":
@@ -256,12 +264,13 @@ async def test_exclusion_rechecked_before_each_post(
     async with httpx.AsyncClient(transport=httpx.MockTransport(responder)) as client:
         monkeypatch.setattr(embeddings_service, "_openai_client", lambda: client)
         result = await indexer.embed_vault(user_id=None)
-        assert result.attempted == len(calls) == (0 if when == "preparation" else 1)
+        assert result.attempted == len(calls) == int(when in ("retry", "next_batch"))
         assert result.failures == 0
         await indexer.embed_vault(user_id=None)
     with closing(sqlite3.connect(guarded_openai)) as db:
         pending = db.execute("SELECT COUNT(*) FROM reservations").fetchone()[0]
-        assert pending == (1 if when == "retry" else 0)
+        # A committed reservation without verified usage stays charged.
+        assert pending == int(when in ("reservation", "retry"))
     assert await state(sessionmaker, note_id) == (EXCLUDED, content_hash(BODY), 0)
 
 

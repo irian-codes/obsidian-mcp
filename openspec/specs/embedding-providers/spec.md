@@ -23,6 +23,11 @@ For a configured standard OpenAI small embedding allowance, each attempt SHALL r
 - **THEN** the indexer SHALL skip the attempt before reserving or sending and leave the note pending
 - **AND** this check SHALL run for each slice and retry without holding a database transaction during provider I/O
 
+#### Scenario: An indexed move completes while waiting for accounting
+
+- **WHEN** a note is no longer current at the check after reserving the attempt
+- **THEN** the application SHALL withhold the input from the provider and keep the committed local reservation
+
 #### Scenario: The provider explicitly refuses spending
 
 - **WHEN** accounting is enabled and OpenAI returns a 429 identifying a spend or credit limit

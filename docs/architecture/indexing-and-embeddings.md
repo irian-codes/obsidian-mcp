@@ -397,9 +397,12 @@ A later pass repeats the whole-note check before purchasing any slices.
 
 The indexer verifies the path and content hash before preparing inputs.
 For OpenAI it reads the row ID, owner, path and hash again before each
-attempt, including later slices and retries. A change already committed to
-the index defers the note before reserving that attempt. The read transaction
-ends before the ledger and network calls. An unindexed filesystem change or
+attempt, including later slices and retries. The guarded path checks both
+before reserving and after waiting for the ledger. A change visible on
+the first check defers the note without spending. A change visible only
+on the second check blocks transmission and keeps the conservative local
+reservation. The read transaction ends before the ledger and network calls.
+An unindexed filesystem change or
 a change after the final check can still race transmission. Conditional
 certification also checks the row after provider I/O.
 

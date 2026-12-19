@@ -1580,6 +1580,10 @@ def _input_token_bound(inputs: list[str]) -> int:
     return sum(max(1, len(item.encode("utf-8"))) for item in inputs)
 
 
+DocumentStage = Literal["reserve", "submit"]
+DocumentCheck = Callable[[DocumentStage], Awaitable[None]]
+
+
 class OpenAIProvider:
     """OpenAI / OpenAI-compatible provider. Uses native batch endpoint and
     retries 429/5xx with exponential backoff."""
@@ -1590,7 +1594,7 @@ class OpenAIProvider:
 
     async def _post(
         self, inputs: list[str], *, following_tokens: int = 0,
-        before_attempt: Callable[[], Awaitable[None]] | None = None,
+        check_document: DocumentCheck | None = None,
     ) -> list[list[float]]:
         url = f"{settings.openai_base_url.rstrip('/')}/embeddings"
         headers = {
@@ -1621,14 +1625,18 @@ class OpenAIProvider:
             budget = embedding_budget.BudgetLedger(path, mode, embedding_budget.token_limit(usd))
             upper_tokens = _input_token_bound(inputs)
 
-        async def reserve() -> None:
+        async def authorize() -> None:
             nonlocal reservation
-            if before_attempt is not None:
-                await before_attempt()
             if budget is not None:
+                if check_document is not None:
+                    await check_document("reserve")
                 reservation = await asyncio.to_thread(
                     budget.reserve, upper_tokens, following_tokens=following_tokens
                 )
+            # The worker may have waited for a thread or a busy ledger. A
+            # move during that wait must also stop the outgoing request.
+            if check_document is not None:
+                await check_document("submit")
 
         async def parse(response: httpx.Response) -> list[list[float]]:
             data = response.json()
@@ -1688,7 +1696,7 @@ class OpenAIProvider:
             parse=parse,
             input_limit=input_limit,
             refuse=spend_limit if budget is not None else None,
-            before_attempt=reserve if budget is not None or before_attempt is not None else None,
+            before_attempt=authorize if budget is not None or check_document is not None else None,
         )
 
     async def embed_one(self, text: str, *, kind: EmbeddingKind) -> list[float]:
@@ -1699,7 +1707,7 @@ class OpenAIProvider:
 
     async def embed_batch(
         self, texts: list[str], *, kind: EmbeddingKind,
-        before_attempt: Callable[[], Awaitable[None]] | None = None,
+        check_document: DocumentCheck | None = None,
     ) -> list[list[float]]:
         if not texts:
             return []
@@ -1714,7 +1722,7 @@ class OpenAIProvider:
             if bounded:
                 remaining -= _input_token_bound(sub)
             out.extend(await self._post(
-                sub, following_tokens=remaining, before_attempt=before_attempt
+                sub, following_tokens=remaining, check_document=check_document
             ))
         return out
 
@@ -2086,16 +2094,11 @@ async def get_embedding(text_input: str, *, kind: EmbeddingKind) -> list[float]:
 
 
 async def get_embeddings_batch(
-    texts: list[str], *, kind: EmbeddingKind,
-    before_attempt: Callable[[], Awaitable[None]] | None = None,
+    texts: list[str], *, kind: EmbeddingKind
 ) -> list[list[float]]:
-    provider = get_provider()
-    inputs = [_with_instruction(t, kind) for t in texts]
-    if before_attempt is not None:
-        if not isinstance(provider, OpenAIProvider):
-            raise RuntimeError("The selected provider cannot verify document scope")
-        return await provider.embed_batch(inputs, kind=kind, before_attempt=before_attempt)
-    return await provider.embed_batch(inputs, kind=kind)
+    return await get_provider().embed_batch(
+        [_with_instruction(t, kind) for t in texts], kind=kind
+    )
 
 
 class StaleCertification(RuntimeError):
@@ -2633,7 +2636,7 @@ async def embed_note(
     # it is not an attempt and debits no budget, even if it then loses the
     # generation check. What is debited is the chunks *sent*, not the note's.
     if sent:
-        async def verify_input() -> None:
+        async def verify_input(stage: DocumentStage) -> None:
             # Chunking, reuse lookup, previous batches and retry backoff all
             # give another writer time to move a note outside provider scope.
             # Query scalars to bypass the identity map. Release the read
@@ -2648,14 +2651,19 @@ async def embed_note(
             await session.commit()
             if current is None:
                 raise StaleCertification(f"notes_metadata row {note.id} changed before submission")
-            if on_provider_call is not None:
+            if stage == "submit" and on_provider_call is not None:
                 on_provider_call(len(sent))
                 on_provider_call = None
 
         try:
             if certified_path is not None and settings.embedding_provider == "openai":
-                fresh = await get_embeddings_batch(
-                    sent, kind="document", before_attempt=verify_input
+                # Document inputs are already formatted. Only queries get
+                # an instruction, and only this provider supports per-POST checks.
+                provider = get_provider()
+                if not isinstance(provider, OpenAIProvider):
+                    raise RuntimeError("The selected provider cannot verify document scope")
+                fresh = await provider.embed_batch(
+                    sent, kind="document", check_document=verify_input
                 )
             else:
                 if on_provider_call is not None:

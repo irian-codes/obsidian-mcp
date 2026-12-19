@@ -2,6 +2,7 @@ import asyncio
 import json
 import multiprocessing
 import sqlite3
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -18,19 +19,17 @@ from src.services import embedding_budget as budget
 from src.services import embeddings
 
 
-def _reserve_in_worker(path: Path) -> bool:
-    try:
-        budget.BudgetLedger(path, "migration", 6).reserve(4)
-    except budget.EmbeddingBudgetError:
-        return False
-    return True
-
-
 def test_concurrent_processes_and_restart_share_one_allowance(tmp_path):
     path = tmp_path / "usage.sqlite3"
     budget.init_ledger(path, {"migration": 6})
-    with multiprocessing.get_context("spawn").Pool(2) as workers:
-        assert sorted(workers.map(_reserve_in_worker, [path, path])) == [False, True]
+    # Spawn only the ledger method. Importing the test module in a child
+    # would load application settings outside the pytest environment.
+    ledger = budget.BudgetLedger(path, "migration", 6)
+    with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as workers:
+        calls = [workers.submit(ledger.reserve, 4) for _ in range(2)]
+        errors = [call.exception(timeout=15) for call in calls]
+        assert errors.count(None) == 1
+        assert sum(isinstance(e, budget.EmbeddingBudgetError) for e in errors) == 1
 
     ledger_after_restart = budget.BudgetLedger(path, "migration", 6)
     with pytest.raises(budget.EmbeddingBudgetError, match="cannot cover"):
@@ -393,3 +392,19 @@ def test_config_refuses_partial_or_unpriced_mode(tmp_path, overrides):
     }
     with pytest.raises(ValidationError, match="(?i)(embedding budget|EMBEDDING_BUDGET)"):
         Settings(**(fields | overrides))
+
+
+@pytest.mark.parametrize("code", [
+    "quota_type", "api_key_spend_limit_exceeded", "insufficient_quota", "project_spend_limit_exceeded",
+    "organization_spend_limit_exceeded", "organization_usage_limit_exceeded",
+])
+async def test_confirmed_hard_stop_does_not_retry(configured, monkeypatch, code):
+    path = configured(100)
+    error = {"code": "other", "type": "insufficient_quota"} if code == "quota_type" else {"code": code}
+    provider = Mock(return_value=httpx.Response(429, json={"error": error}))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        monkeypatch.setattr(embeddings, "_openai_client", lambda: client)
+        with pytest.raises(budget.EmbeddingBudgetError, match="spend or credit"):
+            await embeddings.get_embedding("q", kind="query")
+    provider.assert_called_once()
+    assert _spent(path) == 3

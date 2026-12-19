@@ -12,6 +12,7 @@ from typing import Awaitable, Callable, Literal, Protocol
 
 import httpx
 from sqlalchemy import ARRAY, Integer, any_, delete, literal, select, text, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import (
@@ -1433,7 +1434,7 @@ async def _post_with_retries(
     exception to raise for an input the provider refuses, or `None`; pass
     `None` instead of a callable for a provider with no such refusal.
     `refuse` has the same shape, for any other non-retried status a provider
-    explains in its own words (TEI's 401/403, #426); OpenAI passes none.
+    explains in its own words (TEI's 401/403 or a guarded OpenAI spend cap).
     `before_attempt` authorizes each POST, including retries, outside the
     transport error handler so a local refusal cannot be retried.
     """
@@ -1587,7 +1588,10 @@ class OpenAIProvider:
     MAX_ATTEMPTS = 3
     BASE_DELAY = 1.0
 
-    async def _post(self, inputs: list[str], *, following_tokens: int = 0) -> list[list[float]]:
+    async def _post(
+        self, inputs: list[str], *, following_tokens: int = 0,
+        before_attempt: Callable[[], Awaitable[None]] | None = None,
+    ) -> list[list[float]]:
         url = f"{settings.openai_base_url.rstrip('/')}/embeddings"
         headers = {
             "Authorization": f"Bearer {settings.openai_api_key}",
@@ -1619,6 +1623,8 @@ class OpenAIProvider:
 
         async def reserve() -> None:
             nonlocal reservation
+            if before_attempt is not None:
+                await before_attempt()
             if budget is not None:
                 reservation = await asyncio.to_thread(
                     budget.reserve, upper_tokens, following_tokens=following_tokens
@@ -1654,6 +1660,21 @@ class OpenAIProvider:
                 return None
             return refusals.ProviderInputTooLarge(reason, provider="openai")
 
+        def spend_limit(response: httpx.Response) -> Exception | None:
+            if response.status_code == 429:
+                _, code, kind = _error_message_and_code(response)
+                limits = {
+                    "insufficient_quota", "api_key_spend_limit_exceeded",
+                    "project_spend_limit_exceeded", "organization_spend_limit_exceeded",
+                    "organization_usage_limit_exceeded",
+                }
+                if code in limits or kind in limits:
+                    return embedding_budget.EmbeddingBudgetError(
+                        "OpenAI declined embedding due to a spend or credit limit. "
+                        "Check provider billing. Keyword search is available."
+                    )
+            return None
+
         # The shared client (D14) outlives this call, so no `async with`.
         return await _post_with_retries(
             _openai_client(),
@@ -1666,7 +1687,8 @@ class OpenAIProvider:
             base_delay=self.BASE_DELAY,
             parse=parse,
             input_limit=input_limit,
-            before_attempt=reserve if budget is not None else None,
+            refuse=spend_limit if budget is not None else None,
+            before_attempt=reserve if budget is not None or before_attempt is not None else None,
         )
 
     async def embed_one(self, text: str, *, kind: EmbeddingKind) -> list[float]:
@@ -1676,7 +1698,8 @@ class OpenAIProvider:
         return result[0]
 
     async def embed_batch(
-        self, texts: list[str], *, kind: EmbeddingKind
+        self, texts: list[str], *, kind: EmbeddingKind,
+        before_attempt: Callable[[], Awaitable[None]] | None = None,
     ) -> list[list[float]]:
         if not texts:
             return []
@@ -1690,7 +1713,9 @@ class OpenAIProvider:
             sub = texts[start : start + self.OPENAI_BATCH_LIMIT]
             if bounded:
                 remaining -= _input_token_bound(sub)
-            out.extend(await self._post(sub, following_tokens=remaining))
+            out.extend(await self._post(
+                sub, following_tokens=remaining, before_attempt=before_attempt
+            ))
         return out
 
 
@@ -2061,11 +2086,16 @@ async def get_embedding(text_input: str, *, kind: EmbeddingKind) -> list[float]:
 
 
 async def get_embeddings_batch(
-    texts: list[str], *, kind: EmbeddingKind
+    texts: list[str], *, kind: EmbeddingKind,
+    before_attempt: Callable[[], Awaitable[None]] | None = None,
 ) -> list[list[float]]:
-    return await get_provider().embed_batch(
-        [_with_instruction(t, kind) for t in texts], kind=kind
-    )
+    provider = get_provider()
+    inputs = [_with_instruction(t, kind) for t in texts]
+    if before_attempt is not None:
+        if not isinstance(provider, OpenAIProvider):
+            raise RuntimeError("The selected provider cannot verify document scope")
+        return await provider.embed_batch(inputs, kind=kind, before_attempt=before_attempt)
+    return await provider.embed_batch(inputs, kind=kind)
 
 
 class StaleCertification(RuntimeError):
@@ -2603,10 +2633,36 @@ async def embed_note(
     # it is not an attempt and debits no budget, even if it then loses the
     # generation check. What is debited is the chunks *sent*, not the note's.
     if sent:
-        if on_provider_call is not None:
-            on_provider_call(len(sent))
+        async def verify_input() -> None:
+            # Chunking, reuse lookup, previous batches and retry backoff all
+            # give another writer time to move a note outside provider scope.
+            # Query scalars to bypass the identity map. Release the read
+            # transaction before reserving funds or awaiting the network.
+            nonlocal on_provider_call
+            current = await session.scalar(select(NoteMetadata.id).where(
+                NoteMetadata.id == note.id,
+                NoteMetadata.user_id == note.user_id,
+                NoteMetadata.file_path == certified_path,
+                NoteMetadata.content_hash == certified_hash,
+            ))
+            await session.commit()
+            if current is None:
+                raise StaleCertification(f"notes_metadata row {note.id} changed before submission")
+            if on_provider_call is not None:
+                on_provider_call(len(sent))
+                on_provider_call = None
+
         try:
-            fresh = await get_embeddings_batch(sent, kind="document")
+            if certified_path is not None and settings.embedding_provider == "openai":
+                fresh = await get_embeddings_batch(
+                    sent, kind="document", before_attempt=verify_input
+                )
+            else:
+                if on_provider_call is not None:
+                    on_provider_call(len(sent))
+                fresh = await get_embeddings_batch(sent, kind="document")
+        except (StaleCertification, SQLAlchemyError):
+            raise
         except Exception as e:
             # Swallowed here rather than raised, deliberately:
             # `_reconcile_exclusions` calls this function too and its declared

@@ -395,15 +395,21 @@ request. The ledger checks the remaining inputs on each attempt and reserves
 the current slice only. Concurrent spending can still interrupt the note.
 A later pass repeats the whole-note check before purchasing any slices.
 
-The indexer verifies the path and content hash on its second metadata read
-before constructing provider input. A move or edit already visible there
-defers that note. A later change may still race an outbound request. The
-conditional database update protects certification even after provider I/O.
+The indexer verifies the path and content hash before preparing inputs.
+For OpenAI it reads the row ID, owner, path and hash again before each
+attempt, including later slices and retries. A change already committed to
+the index defers the note before reserving that attempt. The read transaction
+ends before the ledger and network calls. An unindexed filesystem change or
+a change after the final check can still race transmission. Conditional
+certification also checks the row after provider I/O.
 
 When a request's reservation will not fit, the app pauses that embedding
 attempt. Semantic search explains the refusal. Hybrid search reports
 `embedding_budget_paused` and uses keywords alone. Editing remains available.
 The first budget refusal suspends new paid work for this index pass.
+With accounting enabled, a 429 identifying a spend or credit limit stops
+the pass's paid work after one conservative reservation. Transient rate
+limits retain the normal retry policy.
 Local work, including removal of excluded vectors, can continue. A later
 pass checks the allowance again. The migration allowance never renews.
 Weekly allowance has no rollover, and neither mode purchases credits.

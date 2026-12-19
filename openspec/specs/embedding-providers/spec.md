@@ -17,6 +17,17 @@ For a configured standard OpenAI small embedding allowance, each attempt SHALL r
 - **WHEN** the current path or hash differs from the verified input before preparing the embedding request
 - **THEN** that attempt SHALL submit no content to the provider and SHALL NOT certify any vectors
 
+#### Scenario: An indexed move during preparation, backoff or a previous slice
+
+- **WHEN** an OpenAI indexing attempt rereads metadata after preparation and the row no longer matches the verified owner, path and content hash
+- **THEN** the indexer SHALL skip the attempt before reserving or sending and leave the note pending
+- **AND** this check SHALL run for each slice and retry without holding a database transaction during provider I/O
+
+#### Scenario: The provider explicitly refuses spending
+
+- **WHEN** accounting is enabled and OpenAI returns a 429 identifying a spend or credit limit
+- **THEN** the application SHALL retain the first reservation, skip retries and pause paid indexing for the rest of that pass
+
 ### Requirement: Configurable embedding provider selection
 
 The system SHALL support selecting the embedding backend via the `EMBEDDING_PROVIDER` environment variable, with valid values `ollama`, `openai` and `tei`. The default value SHALL be `ollama` so existing deployments continue working without configuration changes.
@@ -81,7 +92,7 @@ The system SHALL embed multiple chunks per indexer pass using the provider's bat
 
 ### Requirement: Retry on transient OpenAI errors
 
-When the OpenAI provider encounters an HTTP 429 or 5xx response or an `httpx.HTTPError` raised while sending the request, the system SHALL retry the request with exponential backoff of 1 s then 2 s, up to 3 attempts in total, before propagating the error. A retry after a 429 or 5xx SHALL be logged at WARNING level; a retry after a transport error SHALL NOT log. When the attempts are exhausted by transport errors, the exception from the last attempt SHALL propagate unchanged; when they are exhausted by a status, the `httpx.HTTPStatusError` for that response SHALL propagate. Any other non-200 status SHALL NOT be retried. A 200 response whose body is not JSON SHALL propagate `json.JSONDecodeError` after one request, with no retry.
+Except for an explicit spend or credit refusal under the shared allowance, when the OpenAI provider encounters an HTTP 429 or 5xx response or an `httpx.HTTPError` raised while sending the request, the system SHALL retry the request with exponential backoff of 1 s then 2 s, up to 3 attempts in total, before propagating the error. A retry after a 429 or 5xx SHALL be logged at WARNING level; a retry after a transport error SHALL NOT log. When the attempts are exhausted by transport errors, the exception from the last attempt SHALL propagate unchanged; when they are exhausted by a status, the `httpx.HTTPStatusError` for that response SHALL propagate. Any other non-200 status SHALL NOT be retried. A 200 response whose body is not JSON SHALL propagate `json.JSONDecodeError` after one request, with no retry.
 
 #### Scenario: Rate limit retry
 - **WHEN** OpenAI returns 429 on the first attempt and 200 on retry

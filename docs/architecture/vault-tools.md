@@ -1245,8 +1245,10 @@ filename. This includes literal `#` or `|`, edge whitespace and a second
 another, so a link to `Quarter.md.md` could appear to name `Quarter.md`.
 When the proposed rewrite would introduce such a target, preflight refuses
 the whole move with `invalid_argument` before changing files or index rows.
-Wiki rewrites similarly reject targets that lose filename characters to
-link syntax. Existing index ambiguities remain. The regression tests are
+Wiki rewrites similarly reject brackets, backticks and line breaks in the
+target. In particular, inline code masking can make the scanner drop
+the whole wikilink. A Markdown href can still encode those characters.
+Existing index ambiguities remain. The regression tests are
 in `tests/test_move_encoded_markdown_links.py`.
 
 **Extraction is bounded per note** at `MAX_LINKS_PER_NOTE` (10,000), applied in

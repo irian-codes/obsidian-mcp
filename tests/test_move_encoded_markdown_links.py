@@ -115,6 +115,19 @@ def test_repeated_extension_does_not_rewrite_the_wrong_incoming_link():
     ) == (body, 0)
 
 
+@pytest.mark.parametrize("name", ["Quarter `draft`.md", "Quarter\n1.md", "Quarter\r1.md"])
+def test_wiki_syntax_that_would_hide_a_target_is_refused_but_markdown_round_trips(name):
+    index = build_vault_index([("Old.md", 1)])
+    with pytest.raises(tools.MoveRewriteAmbiguousTarget):
+        tools._rewrite_links_in_text("[[Old#Part|move]]", "Old.md", name, "src.md", index)
+    result, count = tools._rewrite_links_in_text(
+        "[move](Old.md#Part)", "Old.md", name, "src.md", index
+    )
+    assert count == 1
+    (link,) = extract_links(result)
+    assert resolve_target(link.target, "src.md", build_vault_index([(name, 1)])) == 1
+
+
 @pytest.mark.parametrize("name", ["Quarter #1.md", "Quarter|1.md", "Quarter.md.md", "Quarter .md"])
 @pytest.mark.parametrize("link", ["[move](Old.md#Part)", "[[Old#Part|move]]"])
 def test_rewrite_never_introduces_a_lossy_target(name, link):

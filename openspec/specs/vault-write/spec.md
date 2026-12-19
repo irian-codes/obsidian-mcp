@@ -752,6 +752,12 @@ source, rather than published as a set of successful rewrites.
 - **THEN** preflight SHALL refuse the move before changing files or the index
 - **AND** an existing href with a lossy match SHALL NOT be rewritten as a reference to its shorter namesake
 
+#### Scenario: An inline code delimiter could hide a rewritten wikilink
+
+- **WHEN** a proposed wikilink target contains a backtick or line break
+- **THEN** the move SHALL be refused before publication
+- **AND** a Markdown-only repair MAY use a URI-encoded href that preserves the filename
+
 #### Scenario: Default leaves source-note bodies untouched
 
 - **WHEN** the client calls `move_note(from_path, to_path)` without

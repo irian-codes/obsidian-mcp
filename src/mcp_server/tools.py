@@ -6044,7 +6044,9 @@ def _rewrite_links_in_text(
             new_target = to_stem
         if (
             normalize_target(new_target) != new_target
-            or "[" in new_target or "]" in new_target
+            # A backtick can pair with another in the note. The inline
+            # code mask would hide part of the target on the next scan.
+            or any(c in new_target for c in "[]`\r\n")
             or (new_target.endswith(".md") and not target.endswith(".md"))
         ):
             raise MoveRewriteAmbiguousTarget(source_path)
@@ -6650,9 +6652,10 @@ async def _move_note_locked(
                     drop(read_target)
                     return _body_refusal(
                         f"Move aborted: a rewritten link in {e} could resolve to "
-                        "another note. Nothing was moved, rewritten or reindexed. "
-                        "Choose a destination without link delimiters, edge "
-                        "whitespace or repeated .md extensions.", "invalid_argument"
+                        "another note or disappear from the index. Nothing was moved, "
+                        "rewritten or reindexed. Choose a destination without link "
+                        "or code delimiters, line breaks, edge whitespace or "
+                        "repeated .md extensions.", "invalid_argument"
                     )
                 except MoveRewriteHrefTooLong as e:
                     # Like the rewrite-count cap, this is a whole-plan

@@ -1,9 +1,30 @@
 # Maintaining this fork
 
 Use a feature branch for each manual synchronization. No job in this fork
-should publish an image or release to the upstream namespaces. The upstream
-developer notes in [CLAUDE.md](../CLAUDE.md) describe their deployment.
-[AGENTS.md](../AGENTS.md) records the local differences.
+should publish an image or release to the upstream namespaces. Read the
+[server guide](../AGENTS.md) before reconciling changes.
+
+## Agent instructions
+
+Keep `AGENTS.md` at the repository root as the developer entry point.
+During a sync, compare instruction changes against the previous upstream
+parent. Include files Git merged cleanly and files reported by
+`tests/test_repository_instructions.py`. Review each file before removing it.
+
+1. Extract changes to the server's behavior, test requirements and safety
+   constraints. Check them against the fork's code and current tests.
+2. Adapt the applicable instructions into the root guide. Put technical
+   rationale in the relevant architecture note and link it from the guide.
+   Keep general workflow preferences, personal rule files, tool-specific
+   orchestration and deployment assumptions out of the fork.
+3. Repair active references, including specification scenarios. Preserve
+   historical mentions, compatibility fixtures and runtime guide behavior.
+4. Remove tracked `CLAUDE.md`, `CLAUDE.local.md` and files within `.claude/`
+   at any depth, regardless of case. Leave untracked personal files alone.
+   Stage the reviewed paths, then run
+   `python -m pytest -q tests/test_repository_instructions.py` from the
+   checkout. The check reads the Git index, so a source archive alone cannot
+   exercise it.
 
 ## Decide what to carry
 

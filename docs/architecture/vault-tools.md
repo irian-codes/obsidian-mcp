@@ -2662,6 +2662,11 @@ non-overlapping spans over the original text, one publication, one refresh,
 one event; a task already last among the region's top-level tasks (whatever blank or paragraph lines precede it) is left in place, and that or any unchanged result answers `No changes`. No duplicate check
 against the moved block itself, no block-id check, no partial outcome.
 
+The single-note envelope borrows the source descriptor from the initial
+path check. In required mode both requested paths must still identify that
+anchored note at publication. Repointing either folder alias stops the move
+even if the replacement has the same content hash.
+
 **Refresh, events, usage, rate.** Each published note is refreshed after its
 publication and before its event, in the task tools' order (not the generic
 writers'), with no `may_hold_tasks` gate: `index (destination): …` and

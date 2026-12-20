@@ -454,6 +454,7 @@ Usage logs SHALL NOT record task description or context text.
 - **WHEN** required mode is active and a task writer's target parent has moved or been replaced before its last publication check
 - **THEN** the tool SHALL stop without writing through the old parent, even if the bytes still match
 - **AND** this SHALL include a repointed in-vault folder alias whose old target still exists
+- **AND** for a move within one note both requested paths SHALL still identify the note pinned during move classification
 - **AND** a cross-note move that already inserted the task SHALL report the partial result and leave the source copy intact
 
 #### Scenario: Required mode needs the whole-note hash

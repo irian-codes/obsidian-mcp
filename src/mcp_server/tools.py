@@ -17,7 +17,7 @@ import re
 import stat
 import sys
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import wraps
@@ -105,6 +105,7 @@ from src.services.vault import (
     VAULT_ROOT_NOT_READY_ERROR,
     VAULT_ROOT_OVERLAP_ERROR,
     VAULT_ROOT_UNEXAMINABLE_ERROR,
+    MutableTarget,
     UnconfirmedPublication,
     VaultAnchorUnavailable,
     VaultAssignmentChanged,
@@ -9496,11 +9497,13 @@ def _task_parent_matches(target, requested_path) -> bool:
         return False
 
 
-def _write_task_file_at(target, requested_path, text, *, expected, confirmation):
+def _write_task_file_at(target, requested_path, text, *, expected, confirmation, to_path=None):
     # Still publish through the pinned descriptor. The byte comparison alone
     # cannot detect a parent renamed during planning or the first publication.
-    if settings.write_precondition_required and not _task_parent_matches(target, requested_path):
-        raise RuntimeError(f"{_IN_CALL_CONFLICT_PREFIX} {target.rel}")
+    if settings.write_precondition_required:
+        paths = (requested_path,) if to_path is None or to_path == requested_path else (requested_path, to_path)
+        if not all(_task_parent_matches(target, path) for path in paths):
+            raise RuntimeError(f"{_IN_CALL_CONFLICT_PREFIX} {target.rel}")
     return write_file_at(target, text, expected=expected, confirmation=confirmation)
 
 
@@ -9513,6 +9516,7 @@ async def _run_task_write(
     plan_fn,
     describe,
     after_plan=None,
+    within_move: tuple[MutableTarget, str] | None = None,
 ):
     """D2 steps 3–16 for one task write. `plan_fn(text)` is a pure planner
     (run off the event loop); `describe(plan, rel, extra, dry_run)` renders
@@ -9533,11 +9537,14 @@ async def _run_task_write(
     # D2 step 3: ahead of `open_mutable` and every read.
     if err := _precondition_syntax_error(tool, expected_hash, path=path):
         return err
+    # A same-note move already pinned the file when it classified the paths.
+    # Reopening an alias here could silently select a byte-identical decoy.
+    anchor, to_path = within_move or (None, None)
     try:
-        target = open_mutable(path, user_id=uid)
+        opened = nullcontext(anchor) if anchor is not None else open_mutable(path, user_id=uid)
     except ValueError as e:
         return _body_refusal(str(e), "validation_failed")
-    with target:
+    with opened as target:
         if err := _leaf_state_error(
             target, path,
             missing=f"Note not found: `{_escape_task_path(path)}`. {tool} never creates a note; "
@@ -9600,7 +9607,7 @@ async def _run_task_write(
                 err, _ = await _confirmed_publication(
                     uid,
                     lambda c: _write_task_file_at(
-                        target, path, new_text, expected=existing_bytes, confirmation=c
+                        target, path, new_text, expected=existing_bytes, confirmation=c, to_path=to_path
                     ),
                 )
                 if err:
@@ -10361,8 +10368,16 @@ async def move_task_impl(
                     args=args, effective=effective, dry_run=dry_run,
                     expected_hash=expected_hash, to_expected_hash=to_expected_hash,
                 )
+            return await _move_within(
+                tool=tool, src=src, path=path, to_path=to_path, args=args, effective=effective,
+                dry_run=dry_run, expected_hash=expected_hash, to_expected_hash=to_expected_hash,
+            )
+
+
+async def _move_within(*, tool, src, path, to_path, args, effective, dry_run,
+                       expected_hash, to_expected_hash):
     # D13: the same note.
-    if resume:
+    if args.resume:
         return _task_refusal(
             f"{tool}: `path` and `to_path` name the same note, and a move within one note has "
             "no partial outcome to resume. Nothing was written.", "invalid_argument", path)
@@ -10393,7 +10408,7 @@ async def move_task_impl(
     out = await _run_task_write(
         tool=tool, path=path, expected_hash=expected_hash, dry_run=dry_run,
         plan_fn=lambda text: task_write.plan_move_within(text, args, effective),
-        describe=describe,
+        describe=describe, within_move=(src, to_path),
     )
     if not isinstance(out, BodyOutcome) and out.startswith("No changes for "):
         timing.record("move_outcome", "no_change")

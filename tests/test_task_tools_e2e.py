@@ -249,6 +249,33 @@ def test_required_mode_rechecks_task_parent_after_planning(world, monkeypatch):
     assert world.events == []
 
 
+@pytest.mark.parametrize("retarget", [False, True])
+def test_required_mode_rechecks_the_requested_folder_alias(world, monkeypatch, retarget):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    original = "- [ ] Send invoice\n"
+    write(world, "First/Alpha.md", original)
+    write(world, "Second/Alpha.md", original)
+    alias = world.root / "Current"
+    alias.symlink_to("First", target_is_directory=True)
+    confirm = tools._confirmed_publication
+
+    async def verify(*args, **kwargs):
+        if retarget:
+            alias.unlink()
+            alias.symlink_to("Second", target_is_directory=True)
+        return await confirm(*args, **kwargs)
+
+    monkeypatch.setattr(tools, "_confirmed_publication", verify)
+    out = run(tools.complete_task_impl("Current/Alpha.md", key_of("- [ ] Send invoice"),
+                                       expected_hash=content_hash_for_bytes(original.encode())))
+    assert read(world, "Second/Alpha.md") == original
+    if retarget:
+        assert code_of(out) == "concurrent_write"
+        assert read(world, "First/Alpha.md") == original and world.events == []
+    else:
+        assert code_of(out) is None and "[x]" in read(world, "First/Alpha.md")
+
+
 def test_complete_task_writes_refreshes_then_records_the_event(world):
     note = "# Inbox\n- [ ] Send invoice 📅 2026-11-10\n- [ ] Other\n"
     write(world, "Projects/Alpha.md", note)

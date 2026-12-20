@@ -690,11 +690,12 @@ incumbent, and leaves the final compare-to-rename race unchanged.
 
 ### `move_note`'s post-rename partial-success contract
 
-When preflight finds another indexed note with the destination stem, a
-bare wikilink needs an explicit target. Use the destination path for
-nested notes and keep the `.md` extension for a vault-root destination.
-This keeps a note in the linking folder from capturing the repaired link.
-Aliases, anchors and embed markers survive the rewrite.
+When a repaired wikilink crosses folders or the index contains a namesake,
+use the destination path. Keep the `.md` extension for a vault-root
+destination. A newly created sibling can otherwise capture the link on
+the next scan. Keep the short spelling within a folder when unambiguous.
+Preserve aliases, anchors and embed markers. Refuse a planned rewrite
+when the resolved destination exceeds the index's path length limit.
 
 A `rewrite_links=True` move publishes **twice** — the `renameat2`, then the moved note's own body rewrite — and the second can fail after the first has committed.
 
@@ -1878,8 +1879,10 @@ on a suffixed id calls `read_note` first (L18).
 writers use the ordinary whole-note precondition ladder. A task id cannot
 detect an edit elsewhere in the note. Cross-note moves require both hashes
 before either publication. Recheck the parent directory's identity for
-each task write and its peer in a move. A fresh lookup only confirms the
-requested path. Writes still use the original pinned descriptor. A change
+each task write and its peer in a move. Resolve the requested path again
+to detect a repointed folder alias even if its old target still exists.
+Compare the root and parent identities and the canonical path. Writes
+still use the original pinned descriptor. A change
 after the last check can still race publication. A partial move in this
 mode asks the caller to stop and report the affected notes.
 

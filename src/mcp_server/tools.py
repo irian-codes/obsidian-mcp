@@ -5953,7 +5953,7 @@ def _rewrite_links_in_text(
     resolution would have pointed at `from_rel`, so it now refers to `to_rel`.
 
     Preserves alias (`|...`) and anchor (`#...`) parts. A bare wikilink
-    uses the new stem unless a namesake requires a path. A path-style
+    uses the new stem only within one folder with no known namesake. A path-style
     target keeps its path style and any trailing `.md`.
     Markdown links get a URI-encoded path relative to the linking note.
     Code blocks are skipped.
@@ -5979,9 +5979,10 @@ def _rewrite_links_in_text(
 
     to_stem = PurePosixPath(to_rel).stem
     to_no_md = to_rel[:-3] if to_rel.endswith(".md") else to_rel
-    # A bare stem can silently bind to a different file on the next scan,
-    # especially a file in the linking note's own folder.
-    namesake = any(
+    # A new sibling may not be indexed yet. Across folders, name the
+    # destination explicitly so the next scan cannot prefer that sibling.
+    output_parent = PurePosixPath(output_source_path or source_path).parent
+    qualify = output_parent != PurePosixPath(to_rel).parent or any(
         note_id != from_id and path != to_rel
         for path, note_id in pre_move_index.get("stems", {}).get(to_stem, ())
     )
@@ -6044,7 +6045,7 @@ def _rewrite_links_in_text(
             continue
         target_no_md = target[:-3] if target.endswith(".md") else target
         is_path_style = "/" in target_no_md or target.endswith(".md")
-        if is_path_style or namesake:
+        if is_path_style or qualify:
             new_target = to_no_md + (".md" if target.endswith(".md") else "")
         else:
             new_target = to_stem
@@ -6056,7 +6057,7 @@ def _rewrite_links_in_text(
             or (new_target.endswith(".md") and not target.endswith(".md"))
         ):
             raise MoveRewriteAmbiguousTarget(source_path)
-        if namesake and "/" not in to_no_md:
+        if qualify and "/" not in to_no_md:
             # An explicit extension selects the vault-root path first.
             new_target = to_rel
         embed_prefix = "!" if m.group("embed") else ""
@@ -6113,9 +6114,9 @@ def _rewrite_links_in_text(
 
     if not rewrites:
         return content, 0
-    # Discovery and the Markdown scanner both require the literal suffix.
-    # A temporary metadata row for the new path would mask a lost edge.
-    if not to_rel.endswith(".md"):
+    # Discovery requires a lowercase suffix and a path that fits the index.
+    # The canonical path through a folder alias may exceed the input length.
+    if not to_rel.endswith(".md") or len(to_rel) > MAX_PATH_CHARS:
         raise MoveRewriteAmbiguousTarget(source_path)
     # Bounded per source by the same cap the indexer applies to extraction.
     # Raised, not truncated: a partial rewrite would leave some links pointing
@@ -9479,24 +9480,26 @@ async def _refresh_task_rows(uid: int | None, target, published: bytes):
     )
 
 
-def _task_parent_matches(target) -> bool:
-    """Verify the requested path still names the pinned directory, without creating it."""
+def _task_parent_matches(target, requested_path) -> bool:
+    """Revalidate the caller's path, including any in-vault folder alias."""
     try:
-        parent = vault_fs.open_dir_beneath(target.root_fd, target.parent_rel)
-    except FileNotFoundError:
+        # Only compare identities. Never create a directory or publish
+        # through a newly resolved path.
+        with open_mutable(requested_path, user_id=target.user_id) as current:
+            return (
+                current.rel == target.rel
+                and current.parent_fd is not None and target.parent_fd is not None
+                and os.path.samestat(os.fstat(current.root_fd), os.fstat(target.root_fd))
+                and os.path.samestat(os.fstat(current.parent_fd), os.fstat(target.parent_fd))
+            )
+    except (FileNotFoundError, ValueError):
         return False
-    try:
-        return target.parent_fd is not None and os.path.samestat(
-            os.fstat(parent), os.fstat(target.parent_fd)
-        )
-    finally:
-        os.close(parent)
 
 
-def _write_task_file_at(target, text, *, expected, confirmation):
+def _write_task_file_at(target, requested_path, text, *, expected, confirmation):
     # Still publish through the pinned descriptor. The byte comparison alone
     # cannot detect a parent renamed during planning or the first publication.
-    if settings.write_precondition_required and not _task_parent_matches(target):
+    if settings.write_precondition_required and not _task_parent_matches(target, requested_path):
         raise RuntimeError(f"{_IN_CALL_CONFLICT_PREFIX} {target.rel}")
     return write_file_at(target, text, expected=expected, confirmation=confirmation)
 
@@ -9597,7 +9600,7 @@ async def _run_task_write(
                 err, _ = await _confirmed_publication(
                     uid,
                     lambda c: _write_task_file_at(
-                        target, new_text, expected=existing_bytes, confirmation=c
+                        target, path, new_text, expected=existing_bytes, confirmation=c
                     ),
                 )
                 if err:
@@ -9974,10 +9977,10 @@ def _move_error_text(exc: BaseException) -> str:
     return _task_quote(f"{name}: {exc}", 160)
 
 
-def _move_peer_bytes(target, cap_bytes: int, expected: bytes | None) -> bytes:
+def _move_peer_bytes(target, requested_path, cap_bytes: int, expected: bytes | None) -> bytes:
     """Recheck the other anchored note after planning and root confirmation."""
     try:
-        if expected is not None and not _task_parent_matches(target):
+        if expected is not None and not _task_parent_matches(target, requested_path):
             raise _MoveCheckFailed("changed")
         data = read_bytes_at(target, max_bytes=cap_bytes, label=target.rel)
     except _MoveCheckFailed:
@@ -10432,8 +10435,8 @@ async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, ef
 
         def publish_destination(c):
             if settings.write_precondition_required:
-                _move_peer_bytes(src, cap_bytes, src_bytes)
-            return _write_task_file_at(dst, new_d, expected=dst_bytes, confirmation=c)
+                _move_peer_bytes(src, path, cap_bytes, src_bytes)
+            return _write_task_file_at(dst, to_path, new_d, expected=dst_bytes, confirmation=c)
 
         try:
             err, _ = await _confirmed_publication(uid, publish_destination)
@@ -10513,9 +10516,9 @@ async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, ef
             expected = None
             if settings.write_precondition_required:
                 expected = new_d_bytes if dest_published else dst_bytes
-            data = _move_peer_bytes(dst, cap_bytes, expected)
+            data = _move_peer_bytes(dst, to_path, cap_bytes, expected)
             _check_destination_presence(data, dest_line, moved)
-            return _write_task_file_at(src, r.new_text, expected=o, confirmation=c)
+            return _write_task_file_at(src, path, r.new_text, expected=o, confirmation=c)
 
         try:
             err, _ = await _confirmed_publication(uid, publish_source)

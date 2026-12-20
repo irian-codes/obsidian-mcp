@@ -741,6 +741,11 @@ cannot all be rewritten without one replacement destroying another's span,
 the whole move SHALL be refused before any rename or write, naming that
 source, rather than published as a set of successful rewrites.
 
+#### Scenario: A move would repair a link to a path ignored by note discovery
+
+- **WHEN** a move would rewrite a link to a file without the literal lowercase `.md` suffix
+- **THEN** preflight SHALL refuse it before changing files or the index
+
 #### Scenario: A bare wikilink could resolve to a namesake after a move
 
 - **WHEN** a note in `A/` links to `A/Old.md` as `[[Old]]`, `A/New.md` exists and `A/Old.md` moves to `B/New.md` with link repair

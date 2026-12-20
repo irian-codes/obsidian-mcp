@@ -269,8 +269,11 @@ async def test_semantic_search_orders_dedupes_and_scores(sessionmaker, seeded, m
     assert by_path["far.md"] == pytest.approx(0.0, abs=1e-6)
 
 
-async def test_excluded_window_does_not_hide_eligible_vectors(sessionmaker, seeded, monkeypatch):
-    """The first 50 candidates all belong to a note moved outside scope."""
+@pytest.mark.parametrize("excluded_chunks", [49, 62])
+async def test_excluded_window_does_not_hide_eligible_vectors(
+    sessionmaker, seeded, monkeypatch, excluded_chunks,
+):
+    """A window containing one or zero eligible notes must not hide the next."""
     from src.services.hybrid import hybrid_search
 
     async def fixed_embedding(*args, **kwargs):
@@ -281,16 +284,17 @@ async def test_excluded_window_does_not_hide_eligible_vectors(sessionmaker, seed
     async with sessionmaker() as session:
         session.add_all([
             NoteEmbedding(note_id=seeded["near.md"], chunk_index=i, chunk_text="hidden", embedding=NEAR)
-            for i in range(2, 62)
+            for i in range(2, excluded_chunks)
         ])
         await session.commit()
-        hits = await semantic_search(session, "query", limit=1)
-        assert [hit["path"] for hit in hits] == ["middle.md"]
+        hits = await semantic_search(session, "query", limit=2)
+        assert [hit["path"] for hit in hits] == ["middle.md", "far.md"]
 
     async with sessionmaker() as session:
-        page = await hybrid_search(session, "query", limit=1)
-        assert [hit.path for hit in page.rows] == ["middle.md"]
-        assert page.rows[0].semantic_rank == 1
+        page = await hybrid_search(session, "query", limit=2)
+        assert [(hit.path, hit.semantic_rank) for hit in page.rows] == [
+            ("middle.md", 1), ("far.md", 2),
+        ]
         assert (await session.execute(text("SHOW enable_indexscan"))).scalar() == "on"
 
     async with sessionmaker() as session:

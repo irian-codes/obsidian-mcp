@@ -394,6 +394,20 @@ async def test_a_move_keeps_the_note_findable_by_its_tags(sessionmaker, vault, m
     assert [r["path"] for r in await search(sessionmaker, "Beta")] == ["Beta.md"]
 
 
+async def test_move_derives_tag_lexemes_from_the_same_canonical_text_as_the_index(sessionmaker, vault):
+    raw = b"First line\r\n#foo\x00bar\r\n"
+    (vault / "Alpha.md").write_bytes(raw)
+    await index(vault)
+    await move_with_the_tool(vault, "Alpha.md", "Beta.md")
+    assert (vault / "Beta.md").read_bytes() == raw
+    await index(vault)
+    assert await scalar(
+        sessionmaker,
+        "SELECT tsvector_to_array(ts_filter(content_tsvector, '{b}')) FROM notes_metadata "
+        "WHERE file_path = 'Beta.md'",
+    ) == ["foobar"]
+
+
 async def test_move_notes_stored_tags_fallback_is_owner_scoped(sessionmaker, vault, monkeypatch):
     """Codex r1 #4: multi-user, two tenants each holding `Alpha.md` with
     different tags; the destination read fails after the rename stands, so

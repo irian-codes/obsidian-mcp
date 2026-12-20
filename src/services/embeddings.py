@@ -2961,13 +2961,12 @@ def embedding_excluded(path: str) -> bool:
 
 
 async def eligible_vector_rows(session: AsyncSession, stmt, rows, exact_fallback: bool):
-    """Filter moved notes before the next sweep without hiding a nonempty result."""
-    eligible = [row for row in rows if not embedding_excluded(row.file_path)]
-    if not rows or eligible:
-        return eligible, exact_fallback
+    """Keep out-of-scope chunks from occupying any slots before the next sweep."""
+    if not any(embedding_excluded(row.file_path) for row in rows):
+        return rows, exact_fallback
 
-    # A full window of excluded chunks can hide every in-scope note, even
-    # on an exact scan. Only on this path, discover eligible IDs under the
+    # Even one excluded chunk can hide the next eligible result behind
+    # the SQL limit. Only on this path, discover eligible IDs under the
     # original owner and filters. Keep chunk text and vectors out of that
     # projection. One array parameter avoids a bind per note.
     if not exact_fallback:

@@ -19,10 +19,10 @@ The recall contract is a **benchmark SLO, not a per-query guarantee**, and its b
 - **WHEN** a filtered HNSW query returns zero rows while at least one embedded note satisfies the filter
 - **THEN** the service SHALL execute the exact filtered sequential query and return its results, and the usage log SHALL record `exact_fallback: true`
 
-#### Scenario: A moved note fills the vector window before its embeddings are removed
+#### Scenario: A moved note occupies vector slots before its embeddings are removed
 
-- **WHEN** all fetched chunks match the current embedding exclusions but another embedded note satisfies the owner scope and remaining filters
-- **THEN** semantic search, the hybrid semantic arm and related search SHALL run an exact fallback restricted to eligible notes and SHALL return an eligible hit
+- **WHEN** any fetched chunk matches the current embedding exclusions
+- **THEN** semantic search, the hybrid semantic arm and related search SHALL rerun the limited search using only eligible notes with the original owner scope and filters, even when some first-pass hits are eligible
 - **AND** an excluded note SHALL NOT supply a related-search source or vector result, even before indexing catches up
 
 #### Scenario: Iterative scan is what provides the recall

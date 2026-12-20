@@ -358,13 +358,12 @@ c/50 chunks` says when an arm was full.
 
 **Embedding exclusions.** Semantic, related and hybrid vector results apply
 the current exclusion globs before deduplication and reranking. Related
-search also checks its source. Excluded rows can consume candidate slots
-until the indexer removes their vectors. Pages may be short during this
-interval. When every candidate is excluded, the exact fallback identifies
+search also checks its source. A moved note can retain vectors until the
+next sweep. If any excluded row occupies a slot, the exact fallback identifies
 eligible note IDs under the same owner and filters and reruns the limited
-query using those IDs. This rare scan projects only IDs and paths before
-retrieving the bounded chunks. The keyword arm still includes eligible
-keyword hits.
+query using those IDs. This scan projects only IDs and paths before
+retrieving the bounded chunks. The ordinary per-note deduplication can
+still yield a short page. Keyword eligibility is independent.
 
 **Degradation (D4).** Any exception from the embedding call — and only that
 call — makes the semantic arm unavailable: `ProviderInputTooLarge` →

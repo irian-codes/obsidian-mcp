@@ -1581,17 +1581,22 @@ def _input_token_bound(inputs: list[str]) -> int:
 
 
 def _usable_openai_vector(vector: object, dimensions: int) -> bool:
-    """A guarded vector must support cosine search at pgvector's float32 precision."""
+    """Check cosine search at both storage and candidate selection precision."""
     if not isinstance(vector, list) or len(vector) != dimensions or not all(
         _vector_number_ok(value) for value in vector
     ):
         return False
     import numpy as np
+    from src.services import vector_index
 
     # A finite JSON number can still underflow or overflow during storage
     # or when the index computes the squared norm.
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         stored = np.asarray(vector, dtype=np.float32)
+        if vector_index.index_enabled(dimensions):
+            # The index and query both cast to halfvec and accumulate in
+            # float32. A usable halfvec also implies a usable stored vector.
+            stored = stored.astype(np.float16).astype(np.float32)
         return 0 < float(stored @ stored) < math.inf
 
 

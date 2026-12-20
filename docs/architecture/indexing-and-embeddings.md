@@ -404,7 +404,9 @@ charge. Both models share one balance, including during a switch back
 to the previous Small-only build. No schema conversion or re-enrollment
 is required. Guarded requests reject mismatched response models, wrong
 vector widths, non-finite elements and squared norms that become zero or
-non-finite at float32 precision. A rejected vector cannot certify a note
+non-finite at search precision. Full-size Large uses float32. Indexed
+widths must also survive the halfvec cast on both inputs and queries.
+A rejected vector cannot certify a note
 or release the reservation. An explicit provider spend or
 credit refusal pauses this pass without the ordinary rate-limit retries.
 

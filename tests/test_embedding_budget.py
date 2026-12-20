@@ -492,10 +492,13 @@ async def test_large_retries_and_queries_use_the_same_rate(configured, monkeypat
     pytest.param(budget.LARGE, [0.0] * 3072, 3072, id="zero"),
     pytest.param(budget.LARGE, [1e-60] * 3072, 3072, id="underflow"),
     pytest.param(budget.LARGE, [1e30] * 3072, 3072, id="overflow"),
+    pytest.param(budget.SMALL, [70_000.0] + [0.0] * 1535, 1536, id="halfvec-overflow"),
+    pytest.param(budget.SMALL, [1e-10] * 1536, 1536, id="halfvec-zero"),
 ])
 async def test_bad_vector_or_model_is_not_used_or_refunded(configured, monkeypatch, model, vector, width, kind):
     path = configured(100)
-    monkeypatch.setattr(settings, "openai_embedding_model", budget.LARGE)
+    requested = budget.SMALL if width == 1536 else budget.LARGE
+    monkeypatch.setattr(settings, "openai_embedding_model", requested)
     monkeypatch.setattr(settings, "embedding_dimensions", width)
     monkeypatch.setattr(settings, "embedding_query_instruction", "")
     body = {"data": [{"index": 0, "embedding": vector}], **_usage(1, model)}
@@ -508,7 +511,7 @@ async def test_bad_vector_or_model_is_not_used_or_refunded(configured, monkeypat
             else:
                 await embeddings.get_embeddings_batch(["abc"], kind="document")
     provider.assert_called_once()
-    assert _spent(path) == 20
+    assert _spent(path) == budget.charge_units(requested, 3)
 
 
 @pytest.mark.parametrize("code", [

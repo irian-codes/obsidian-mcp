@@ -1263,7 +1263,7 @@ async def test_a_backlink_rewrite_flushes_its_whole_ancestor_chain(
     assert "rewrote 1 link(s)" in result, result
     assert (note_vault / "Refs" / "New" / "source.md").read_text(
         encoding="utf-8"
-    ) == "See [[new]]\n"
+    ) == "See [[new.md]]\n"
 
     # The rewrite publishes last, so its chain is the tail: innermost first,
     # ending at the vault root. (The leading entries are the move's own — both

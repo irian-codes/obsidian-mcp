@@ -65,6 +65,9 @@ class _Result:
     def __init__(self, rows=()):
         self._rows = list(rows)
 
+    def __iter__(self):
+        return iter(self._rows)
+
     def all(self):
         return self._rows
 
@@ -319,14 +322,18 @@ def test_excluded_note_remains_keyword_only_before_vector_cleanup(monkeypatch):
     monkeypatch.setattr(settings, "keyword_snippet_rows", 0)
     monkeypatch.setattr(settings, "embedding_exclude_patterns", ["Private/*"])
     hidden = "Private/Moved.md"
+    first = [sem_row(1, hidden, chunk="EXCLUDED"), sem_row(2, "visible.md")]
+    refill = [first[1], sem_row(3, "more.md")]
     session = _Session(
         ranked=[[kw_row(1, hidden)]],
-        semantic=[[sem_row(1, hidden, chunk="EXCLUDED"), sem_row(2, "visible.md")]],
+        # Initial candidates, path projection, then the eligible-only search.
+        semantic=[first, [first[0], *refill], refill],
     )
     result = _search(session)
-    assert result.semantic_rows == 1 and result.overlap == 0
+    assert result.semantic_rows == 2 and result.overlap == 0
+    assert not session.answers["semantic"]
     text, paths = _render("q", result)
-    assert set(paths) == {hidden, "visible.md"} and "EXCLUDED" not in text
+    assert set(paths) == {hidden, "visible.md", "more.md"} and "EXCLUDED" not in text
     assert "semantic_rank: -" in next(line for line in text.splitlines() if hidden in line)
 
 

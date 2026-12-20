@@ -382,7 +382,7 @@ async def test_a_source_with_matched_fences_moves_and_rewrites(offline, monkeypa
 
     assert "Move aborted" not in result
     assert (offline / "Moved" / "Renamed.md").exists()
-    assert "[[Renamed]]" in read(offline, "Refs.md")
+    assert "[[Moved/Renamed]]" in read(offline, "Refs.md")
 
 
 async def test_every_offending_source_is_named(offline, monkeypatch):
@@ -502,7 +502,7 @@ async def test_a_fence_shaped_frontmatter_scalar_does_not_block_a_rewrite(
 
     assert "Move aborted" not in result
     after = read(offline, "Refs.md")
-    assert "[[Renamed]]" in after
+    assert "[[Moved/Renamed]]" in after
     # The block itself is untouched, fence-shaped scalar included.
     assert after.startswith("---\nliteral: |\n   ```\n---\n")
 
@@ -631,7 +631,7 @@ async def test_the_refusal_clears_once_every_row_is_stamped(offline, monkeypatch
 
     assert "Move aborted" not in result
     assert (offline / "Moved" / "Renamed.md").exists()
-    assert "[[Renamed]]" in read(offline, "Refs.md")
+    assert "[[Moved/Renamed]]" in read(offline, "Refs.md")
 
 
 class _RecordingSession:

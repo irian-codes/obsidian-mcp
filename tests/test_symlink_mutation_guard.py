@@ -483,7 +483,7 @@ async def test_move_through_a_symlinked_folder_keeps_the_index_consistent(
     assert -1 not in backlink_params.values()
 
     # And the backlink itself was rewritten.
-    assert (writable / "src.md").read_text(encoding="utf-8") == "See [[B]]\n"
+    assert (writable / "src.md").read_text(encoding="utf-8") == "See [[Real/B]]\n"
 
     # `statements[2]` is the #150 stale-extraction guard — a SELECT, and the
     # move only got this far because it found nothing.

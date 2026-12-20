@@ -1214,6 +1214,12 @@ what a destructive tool mutates on disk and needs its own proposal and its own
 adversarial pass. Keeping them exact is what makes the scanner swap a pure
 performance change with an empty behaviour delta.
 
+**Move preflight and indexing.** If the move would rewrite any links,
+the destination must end with lowercase `.md`, matching note discovery.
+The keyword head uses the indexer's canonical text for title and tags,
+including newline normalization and NUL removal. The rename preserves the
+original bytes. The write precondition still covers the raw file.
+
 **Markdown move targets are URL-decoded exactly once before resolution**, as
 extraction already does. Only the href is decoded: link labels and anchors
 retain their original bytes. Generated relative hrefs URI-encode the filesystem

@@ -98,7 +98,7 @@ from src.services import (
 )
 from src.services import task_settings as task_settings_service
 from src.services import tasks as tasks_service
-from src.services.note_hash import canonical_note_hash
+from src.services.note_hash import canonical_note_hash, canonical_note_text_strict
 from src.services.conflict_copies import is_conflict_copy
 from src.services.vault import (
     MAX_PATH_CHARS,
@@ -6113,6 +6113,10 @@ def _rewrite_links_in_text(
 
     if not rewrites:
         return content, 0
+    # Discovery and the Markdown scanner both require the literal suffix.
+    # A temporary metadata row for the new path would mask a lost edge.
+    if not to_rel.endswith(".md"):
+        raise MoveRewriteAmbiguousTarget(source_path)
     # Bounded per source by the same cap the indexer applies to extraction.
     # Raised, not truncated: a partial rewrite would leave some links pointing
     # at a path the move is about to vacate, reported as a success.
@@ -6662,7 +6666,7 @@ async def _move_note_locked(
                     return _body_refusal(
                         f"Move aborted: a rewritten link in {e} could resolve to "
                         "another note or disappear from the index. Nothing was moved, "
-                        "rewritten or reindexed. Choose a destination without link "
+                        "rewritten or reindexed. Choose a lowercase .md suffix and avoid link "
                         "or code delimiters, line breaks, edge whitespace or "
                         "repeated .md extensions.", "invalid_argument"
                     )
@@ -6882,8 +6886,10 @@ async def _move_note_locked(
             renamed_bytes = read_bytes_at(
                 dst_target, max_bytes=MAX_NOTE_BYTES, label=to_rel
             )
+            # Derive the keyword head exactly as the indexer does. A later
+            # equal-hash pass won't reparse a tag split by a literal NUL.
             parsed_frontmatter, moved_body = parse_frontmatter(
-                renamed_bytes.decode("utf-8")
+                canonical_note_text_strict(renamed_bytes)
             )
             parsed_tags = extract_tags(moved_body, parsed_frontmatter)
             moved_title = _note_title(parsed_frontmatter, dest_name)

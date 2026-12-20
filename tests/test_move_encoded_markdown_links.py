@@ -251,6 +251,8 @@ def test_generated_href_checks_exact_scanner_boundary(extra, anchor):
     ("/".join(["文" * 80] * 3 + ["Moved.md"]), "resource_limit"),
     ("Quarter #1.md", "invalid_argument"),
     ("Quarter.md.md", "invalid_argument"),
+    ("Quarter.MD", "invalid_argument"),
+    ("Quarter.txt", "invalid_argument"),
 ])
 async def test_invalid_generated_href_aborts_before_filesystem_or_database_mutation(
     monkeypatch, tmp_path, destination, code

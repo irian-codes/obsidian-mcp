@@ -154,6 +154,26 @@ def test_move_around_namesake_resolves_to_moved_note(source, destination, namesa
         assert "alias" in result and "#Part" in result
 
 
+@pytest.mark.parametrize("destination", ["B/New.md", "New.md"])
+def test_rewrite_survives_a_sibling_missing_from_the_last_scan(destination):
+    source, old = "A/Link.md", "A/Old.md"
+    before = build_vault_index([(old, 1), (source, 2)])
+    after = build_vault_index([(destination, 1), (source, 2), ("A/New.md", 3)])
+    text, count = tools._rewrite_links_in_text(
+        "[[Old]] ![[Old#Part|alias]]", old, destination, source, before
+    )
+    assert count == 2 and "![[" in text and "#Part|alias" in text
+    assert [resolve_target(link.target, source, after) for link in extract_links(text)] == [1, 1]
+
+
+def test_rewrite_refuses_overlong_resolved_destination():
+    # A short in-vault folder alias can resolve to a longer stored path.
+    path = "/".join(["a" * 204] * 5 + ["New.md"])
+    assert len(path) > tools.MAX_PATH_CHARS
+    with pytest.raises(tools.MoveRewriteAmbiguousTarget):
+        tools._rewrite_links_in_text("[[Old]]", "Old.md", path, "src.md", build_vault_index([("Old.md", 1)]))
+
+
 def test_unrelated_same_basename_keeps_original_bytes():
     body = "[[Target Space#Details|local alias]]\n[local](./Target%20Space.md#A%25)\n"
     source = "fixture/other/Source.md"

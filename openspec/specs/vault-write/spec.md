@@ -745,11 +745,13 @@ source, rather than published as a set of successful rewrites.
 
 - **WHEN** a move would rewrite a link to a file without the literal lowercase `.md` suffix
 - **THEN** preflight SHALL refuse it before changing files or the index
+- **AND** preflight SHALL also refuse a planned repair when the resolved destination exceeds the index path limit
 
 #### Scenario: A bare wikilink could resolve to a namesake after a move
 
 - **WHEN** a note in `A/` links to `A/Old.md` as `[[Old]]`, `A/New.md` exists and `A/Old.md` moves to `B/New.md` with link repair
 - **THEN** the repaired link SHALL resolve to `B/New.md` and preserve any anchor, alias and embed marker
+- **AND** the same guarantee SHALL hold when `A/New.md` was created after the last index pass
 - **AND** for a destination of `New.md` at the vault root it SHALL resolve to the root file
 
 #### Scenario: An encoded descendant Markdown link has a root namesake

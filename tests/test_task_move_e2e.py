@@ -475,6 +475,50 @@ def test_strict_destination_parent_replaced_before_insert_writes_nothing(world, 
     assert read(world, src) == INBOX and world.events == []
 
 
+@pytest.mark.parametrize("peer", ["source", "destination"])
+def test_strict_move_rechecks_requested_alias_for_each_peer(world, monkeypatch, peer):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    src, dst = "Current/Inbox.md", "Current/Money.md"
+    for folder in ("First", "Second"):
+        write(world, f"{folder}/Inbox.md", INBOX)
+        write(world, f"{folder}/Money.md", MONEY if peer == "source" else MOVED_MONEY)
+    write(world, "First/Money.md", MONEY)
+    original = tools.task_write.plan_move
+    record = tools._record_note_events
+    alias = world.root / "Current"
+    alias.symlink_to("First", target_is_directory=True)
+
+    def retarget():
+        alias.unlink()
+        alias.symlink_to("Second", target_is_directory=True)
+
+    def plan(*args):
+        result = original(*args)
+        if peer == "source":
+            retarget()
+        return result
+
+    async def after_insert(uid, events):
+        await record(uid, events)
+        if peer == "destination":
+            retarget()
+
+    monkeypatch.setattr(tools.task_write, "plan_move", plan)
+    monkeypatch.setattr(tools, "_record_note_events", after_insert)
+    # Only the peer uses the alias. The file to publish keeps its real path.
+    out = run(tools.move_task_impl(src if peer == "source" else "First/Inbox.md",
+                                   key_of(TASK), dst if peer == "destination" else "First/Money.md",
+                                   expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
+    assert read(world, "First/Inbox.md") == read(world, "Second/Inbox.md") == INBOX
+    if peer == "source":
+        assert code_of(out) == "concurrent_write" and world.events == []
+        assert read(world, "First/Money.md") == read(world, "Second/Money.md") == MONEY
+    else:
+        assert code_of(out) == "task_move_incomplete"
+        assert payload_of(out)["reason"] == "destination_changed"
+        assert read(world, "First/Money.md") == read(world, "Second/Money.md") == MOVED_MONEY
+
+
 def test_strict_uncertain_destination_publication_does_not_suggest_replay(world, monkeypatch):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     key = setup_pair(world)

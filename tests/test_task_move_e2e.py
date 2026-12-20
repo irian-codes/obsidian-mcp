@@ -1368,6 +1368,55 @@ def test_two_paths_to_one_file_are_refused(world):
 TWO_SECTIONS = "# Today\n- [ ] a\n    - ctx\n- [ ] b\n# Later\n- [ ] c\n"
 
 
+@pytest.mark.parametrize("alias_role", ["source", "destination", "both", "before_plan", "stable"])
+def test_strict_same_note_move_rechecks_both_requested_paths(world, monkeypatch, alias_role):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
+    for folder in ("First", "Second"):
+        write(world, f"{folder}/Inbox.md", TWO_SECTIONS)
+    alias = world.root / "Current"
+    alias.symlink_to("First", target_is_directory=True)
+    original = tools.task_write.plan_move_within
+
+    def retarget():
+        alias.unlink()
+        alias.symlink_to("Second", target_is_directory=True)
+
+    if alias_role == "before_plan":
+        # Both descriptors are open. Reopening the spelling now would select
+        # a different file with the same hash.
+        open_target = tools.open_mutable
+        opened = []
+
+        def capture(*args, **kwargs):
+            target = open_target(*args, **kwargs)
+            opened.append(target.rel)
+            if len(opened) == 2:
+                retarget()
+            return target
+
+        monkeypatch.setattr(tools, "open_mutable", capture)
+    elif alias_role != "stable":
+        def plan(*args):
+            result = original(*args)
+            retarget()
+            return result
+
+        monkeypatch.setattr(tools.task_write, "plan_move_within", plan)
+    direct, via_alias = "First/Inbox.md", "Current/Inbox.md"
+    src = via_alias if alias_role in ("source", "both", "before_plan") else direct
+    dst = direct if alias_role == "source" else via_alias
+    out = run(tools.move_task_impl(src, key_of("- [ ] a"), dst, to_section="Later",
+                                   expected_hash=h(TWO_SECTIONS)))
+    assert read(world, "Second/Inbox.md") == TWO_SECTIONS
+    if alias_role == "stable":
+        assert code_of(out) is None, out
+        assert read(world, direct) == "# Today\n- [ ] b\n# Later\n- [ ] c\n- [ ] a\n    - ctx\n"
+        assert order(world) == [("refresh", direct), ("event", direct)]
+    else:
+        assert code_of(out) == "concurrent_write", out
+        assert read(world, direct) == TWO_SECTIONS and world.events == []
+
+
 def test_moving_a_task_to_another_section_of_its_note(world):
     """Scenario: Moving a task to another section of its note (scenario 20,
     below)."""

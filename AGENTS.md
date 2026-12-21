@@ -21,8 +21,10 @@ when syncing upstream.
   startup checks. Use it only for isolated registry introspection.
 - Exercise writes and retrieval through the actual MCP tools. Check stale
   versions, concurrent edits, partial moves and final file bytes. Never
-  replay a write with an uncertain outcome. Required mode checks all task
-  writers and both notes of a cross-note move. Preserve encoded link repair.
+  replay a write with an uncertain outcome. Preserve upstream task hash
+  exemptions and content retries. Required mode rechecks folders for every
+  task writer and both paths of a move, even without hashes. Keep encoded
+  link repair.
 - Keep the client and topic guide map separate from these developer
   instructions. Test the default and optional tool sets, read-only discovery,
   direct denials and redaction. An annotation cannot enforce permission.

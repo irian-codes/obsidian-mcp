@@ -35,7 +35,11 @@ one: what the next pass's selection predicate does with the row the move left
 behind. Skipped unless `PGVECTOR_TEST_ADMIN_URL` is set — see `_harness.py`.
 """
 import hashlib
+import sqlite3
+from contextlib import closing
+from decimal import Decimal
 
+import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text
@@ -45,6 +49,7 @@ import src.database
 import src.mcp_server.tools as tools
 from src.mcp_server.auth import current_permission
 from src.models.db import NoteEmbedding, NoteMetadata
+from src.services import embedding_budget
 from src.services import embeddings as embeddings_service
 from src.services import indexer
 import _harness
@@ -106,7 +111,7 @@ async def vault(sessionmaker, monkeypatch, tmp_path):
     monkeypatch.setattr(src.database, "async_session", sessionmaker)
     monkeypatch.setattr(indexer, "_is_paused", lambda: False)
 
-    async def fake_batch(chunks):
+    async def fake_batch(chunks, **_kw):
         # One deterministic non-zero unit vector per chunk. The values do not
         # matter here; that a vector *exists* is the whole assertion.
         return [[1.0] + [0.0] * (DIM - 1) for _ in chunks]
@@ -191,6 +196,125 @@ async def move_with_the_indexer(root, frm: str, to: str) -> None:
 
 
 MOVERS = {"move_note": move_with_the_tool, "indexer": move_with_the_indexer}
+
+
+@pytest.fixture
+def guarded_openai(vault, monkeypatch, tmp_path):
+    ledger = tmp_path / "allowance.db"
+    embedding_budget.init_ledger(ledger, {"migration": 50_000_000})
+    for key, value in {
+        "embedding_provider": "openai",
+        "openai_api_key": "test-key",
+        "openai_base_url": embedding_budget.BASE_URL,
+        "openai_embedding_model": embedding_budget.MODEL,
+        "openai_embedding_budget_db": ledger,
+        "openai_embedding_budget_mode": "migration",
+        "openai_embedding_budget_usd": Decimal("1.00"),
+    }.items():
+        monkeypatch.setattr(settings, key, value)
+    monkeypatch.setattr(embeddings_service, "get_provider", embeddings_service.OpenAIProvider)
+    monkeypatch.setattr(embeddings_service.OpenAIProvider, "BASE_DELAY", 0)
+    return ledger
+
+
+@pytest.mark.parametrize("when", ["preparation", "reservation", "retry", "next_batch"])
+async def test_exclusion_rechecked_before_each_post(
+    sessionmaker, vault, guarded_openai, monkeypatch, when
+):
+    note_id = await seed(sessionmaker, vault, INCLUDED, with_vector=False)
+    if when == "preparation":
+        lookup = embeddings_service._lookup_reusable_vectors
+
+        async def move_after_lookup(*args):
+            reusable = await lookup(*args)
+            await move_with_the_tool(vault, INCLUDED, EXCLUDED)
+            return reusable
+
+        monkeypatch.setattr(embeddings_service, "_lookup_reusable_vectors", move_after_lookup)
+    if when == "reservation":
+        run_in_thread = embeddings_service.asyncio.to_thread
+
+        async def move_before_reservation_returns(fn, *args, **kwargs):
+            result = await run_in_thread(fn, *args, **kwargs)
+            if getattr(fn, "__func__", None) is embedding_budget.BudgetLedger.reserve:
+                await move_with_the_tool(vault, INCLUDED, EXCLUDED)
+            return result
+
+        monkeypatch.setattr(embeddings_service.asyncio, "to_thread", move_before_reservation_returns)
+    if when == "next_batch":
+        chunks = [embeddings_service.ChunkSpec(s, (), 0) for s in ("first", "second")]
+        monkeypatch.setattr(embeddings_service.OpenAIProvider, "OPENAI_BATCH_LIMIT", 1)
+        monkeypatch.setattr(embeddings_service, "chunk_note_bounded", lambda *a, **kw: (chunks, False))
+
+    calls = []
+
+    async def responder(request):
+        calls.append(request)
+        if when in ("preparation", "reservation") or len(calls) > 1:
+            pytest.fail("A moved note reached the provider")
+        await move_with_the_tool(vault, INCLUDED, EXCLUDED)
+        if when == "retry":
+            return httpx.Response(503)
+        return httpx.Response(200, json={
+            "model": embedding_budget.MODEL,
+            "data": [{"index": 0, "embedding": [1.0] + [0.0] * (DIM - 1)}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(responder)) as client:
+        monkeypatch.setattr(embeddings_service, "_openai_client", lambda: client)
+        result = await indexer.embed_vault(user_id=None)
+        assert result.attempted == len(calls) == int(when in ("retry", "next_batch"))
+        assert result.failures == 0
+        await indexer.embed_vault(user_id=None)
+    with closing(sqlite3.connect(guarded_openai)) as db:
+        pending = db.execute("SELECT COUNT(*) FROM reservations").fetchone()[0]
+        # A committed reservation without verified usage stays charged.
+        assert pending == int(when in ("reservation", "retry"))
+    assert await state(sessionmaker, note_id) == (EXCLUDED, content_hash(BODY), 0)
+
+
+async def test_spend_refusal_pauses_remaining_notes(sessionmaker, vault, guarded_openai, monkeypatch):
+    for path in (INCLUDED, "Public/B.md"):
+        await seed(sessionmaker, vault, path, with_vector=False)
+    calls = []
+
+    def refuse(request):
+        calls.append(request)
+        return httpx.Response(429, json={"error": {"code": "insufficient_quota"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as client:
+        monkeypatch.setattr(embeddings_service, "_openai_client", lambda: client)
+        result = await indexer.embed_vault(user_id=None)
+    assert result.budget_paused
+    assert result.attempted == len(calls) == 1
+
+
+async def test_move_visible_at_metadata_reread_prevents_provider_submission(
+    sessionmaker, vault, monkeypatch
+):
+    """Move the file after the body read, before the second metadata query."""
+    note_id = await seed(sessionmaker, vault, INCLUDED, with_vector=False)
+    moved = False
+    run_in_thread = indexer.asyncio.to_thread
+
+    async def move_after_parse(fn, *args, **kwargs):
+        nonlocal moved
+        result = await run_in_thread(fn, *args, **kwargs)
+        if fn is indexer.parse_frontmatter and not moved:
+            moved = True
+            await move_with_the_tool(vault, INCLUDED, EXCLUDED)
+        return result
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("The excluded note reached the embedding provider")
+
+    monkeypatch.setattr(embeddings_service, "get_embeddings_batch", forbidden)
+    monkeypatch.setattr(indexer.asyncio, "to_thread", move_after_parse)
+    result = await indexer.embed_vault(user_id=None)
+    assert moved and result.attempted == 0
+    await indexer.embed_vault(user_id=None)
+    assert await state(sessionmaker, note_id) == (EXCLUDED, content_hash(BODY), 0)
 
 
 # ── certify, then move ──────────────────────────────────────────────────────

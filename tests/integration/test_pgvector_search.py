@@ -237,7 +237,7 @@ async def seeded(sessionmaker, monkeypatch):
 
 
 async def test_semantic_search_orders_dedupes_and_scores(sessionmaker, seeded, monkeypatch):
-    async def fake_get_embedding(text_: str):
+    async def fake_get_embedding(text_: str, **_kw):
         return QUERY
 
     monkeypatch.setattr(
@@ -256,7 +256,7 @@ async def test_semantic_search_orders_dedupes_and_scores(sessionmaker, seeded, m
     # they read false and the chunk preview is present.
     assert set(results[0]) == {
         "path", "title", "tags", "chunk", "chunk_index", "similarity",
-        "stale", "embedding_truncated",
+        "stale", "embedding_truncated", "section",
     }
     assert all(r["stale"] is False for r in results)
     assert all(r["embedding_truncated"] is False for r in results)
@@ -267,6 +267,41 @@ async def test_semantic_search_orders_dedupes_and_scores(sessionmaker, seeded, m
     assert by_path["near.md"] == pytest.approx(1.0, abs=1e-6)
     assert by_path["middle.md"] == pytest.approx(0.8, abs=1e-6)
     assert by_path["far.md"] == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("excluded_chunks", [49, 62])
+async def test_excluded_window_does_not_hide_eligible_vectors(
+    sessionmaker, seeded, monkeypatch, excluded_chunks,
+):
+    """A window containing one or zero eligible notes must not hide the next."""
+    from src.services.hybrid import hybrid_search
+
+    async def fixed_embedding(*args, **kwargs):
+        return QUERY
+
+    monkeypatch.setattr("src.services.embeddings.get_embedding", fixed_embedding)
+    monkeypatch.setattr(settings, "embedding_exclude_patterns", ["near.*"])
+    async with sessionmaker() as session:
+        session.add_all([
+            NoteEmbedding(note_id=seeded["near.md"], chunk_index=i, chunk_text="hidden", embedding=NEAR)
+            for i in range(2, excluded_chunks)
+        ])
+        await session.commit()
+        hits = await semantic_search(session, "query", limit=2)
+        assert [hit["path"] for hit in hits] == ["middle.md", "far.md"]
+
+    async with sessionmaker() as session:
+        page = await hybrid_search(session, "query", limit=2)
+        assert [(hit.path, hit.semantic_rank) for hit in page.rows] == [
+            ("middle.md", 1), ("far.md", 2),
+        ]
+        assert (await session.execute(text("SHOW enable_indexscan"))).scalar() == "on"
+
+    async with sessionmaker() as session:
+        # An authorized filter that really has no in-scope matches stays empty.
+        assert await semantic_search(session, "query", folder="near", limit=1) == []
+    out = await tools.find_related_impl("middle.md", limit=1)
+    assert "far.md" in out and "near.md" not in out
 
 
 async def test_embedding_rows_are_plain_lists_on_pgvector_05(sessionmaker, seeded):

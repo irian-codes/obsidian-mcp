@@ -27,6 +27,21 @@ from src.services.vault import (
 
 
 @pytest.fixture(autouse=True)
+def _no_keyword_generation(monkeypatch):
+    """#351: `move_note` now stops its link rewrites when its metadata
+    transaction fails, so these scripted fake sessions must let that
+    transaction succeed. Its opening generation lock and fingerprint re-read
+    are pinned against PostgreSQL in `tests/integration/test_keyword_ranking_pg.py`;
+    stand them down here, as the other offline move modules do."""
+    from src.mcp_server import tools as _tools
+
+    async def _noop(_session):
+        return None
+
+    monkeypatch.setattr(_tools, "_enter_keyword_generation", _noop)
+
+
+@pytest.fixture(autouse=True)
 def offline(monkeypatch, tmp_path):
     monkeypatch.setattr(tools.settings, "vault_path", str(tmp_path))
     from src.services import vault as vault_service
@@ -367,7 +382,7 @@ async def test_a_source_with_matched_fences_moves_and_rewrites(offline, monkeypa
 
     assert "Move aborted" not in result
     assert (offline / "Moved" / "Renamed.md").exists()
-    assert "[[Renamed]]" in read(offline, "Refs.md")
+    assert "[[Moved/Renamed]]" in read(offline, "Refs.md")
 
 
 async def test_every_offending_source_is_named(offline, monkeypatch):
@@ -487,7 +502,7 @@ async def test_a_fence_shaped_frontmatter_scalar_does_not_block_a_rewrite(
 
     assert "Move aborted" not in result
     after = read(offline, "Refs.md")
-    assert "[[Renamed]]" in after
+    assert "[[Moved/Renamed]]" in after
     # The block itself is untouched, fence-shaped scalar included.
     assert after.startswith("---\nliteral: |\n   ```\n---\n")
 
@@ -616,7 +631,7 @@ async def test_the_refusal_clears_once_every_row_is_stamped(offline, monkeypatch
 
     assert "Move aborted" not in result
     assert (offline / "Moved" / "Renamed.md").exists()
-    assert "[[Renamed]]" in read(offline, "Refs.md")
+    assert "[[Moved/Renamed]]" in read(offline, "Refs.md")
 
 
 class _RecordingSession:

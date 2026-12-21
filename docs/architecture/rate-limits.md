@@ -34,8 +34,8 @@ nothing to slow it and nothing to tell it to stop.
 | 1a | Request occupancy (#261, #188) | `APIKeyMiddleware`, before auth session through ASGI completion | global / presented-bearer fingerprint | 64 / 20, waiters 64 / 16, sharing one 2 s transport deadline with 1b; mode default **shadow** | enforce: transport 429 after the deadline or on waiter overflow; queue: admitted with an overrun; shadow: observation only. A disconnected waiter is released at once | `mcp_concurrency_pressure` event; request-level `concurrency_counters`; authenticated observations can accompany tool rows |
 | 1b | Auth-session occupancy (#261, #188) | around the middleware's own DB session only | global | 2, waiters 32, same deadline as 1a | enforce: transport 429 before opening a session; queue/shadow as 1a | same transport event and counters |
 | 1c | Body-memory budget (#322) | `APIKeyMiddleware`, after authentication and the auth permit, before the app reads a byte; **POST only** | process (two lanes: ≤ 1 MiB small, the rest large) | cgroup limit × 0.5 ÷ 8 (128 MiB on 2 GiB), 15 s wait, 8 waiters; **always on, every mode** | transport **429** `code: body_memory` + `Retry-After: 2`; **413** for a declared length above the per-request limit | `mcp_concurrency_pressure`, `reason: body:memory`; **not** in `concurrency_counters` |
-| 2 | General velocity bucket | `_tracked`, first gate | principal | 120/min, burst 30 (`MCP_RATE_LIMIT_PER_MINUTE`, `MCP_RATE_LIMIT_BURST`) | in-band, sentinel line | `rate_limited`, scope `principal` — **coalesced** |
-| 3 | Write velocity bucket | `_tracked` (write tools) **and** `PUT /transfer/upload` | principal | 60/min, burst 15 (`MCP_WRITE_RATE_LIMIT_PER_MINUTE`, `MCP_WRITE_RATE_LIMIT_BURST`) | in-band on a tool; **429** on the transfer route | `rate_limited`, scope `principal_write` — **coalesced** |
+| 2 | General velocity bucket | `_tracked`, first gate | principal | 600/min, burst 120 (`MCP_RATE_LIMIT_PER_MINUTE`, `MCP_RATE_LIMIT_BURST`) | in-band, sentinel line | `rate_limited`, scope `principal` — **coalesced** |
+| 3 | Write velocity bucket | `_tracked` (write tools) **and** `PUT /transfer/upload` | principal | 120/min, burst 30 (`MCP_WRITE_RATE_LIMIT_PER_MINUTE`, `MCP_WRITE_RATE_LIMIT_BURST`) | in-band on a tool; **429** on the transfer route | `rate_limited`, scope `principal_write` — **coalesced** |
 | 4 | Vault admission (#66) | `_tracked` | user | — | in-band | `no_vault_assigned` (and the three vault-root quarantine markers, #199) |
 | 5a | Unencodable-argument screen (#149) | `_tracked` | argument | — | in-band | `argument_not_encodable` |
 | 5b | Query and import-URL length caps | `_tracked`, beside 5a | argument | 8,192 (`MAX_SEARCH_QUERY_CHARS`; `MAX_IMPORT_URL_CHARS` for `import_from_url`'s `url`, #322) | in-band | `argument_too_long` — **own row** |
@@ -45,13 +45,17 @@ nothing to slow it and nothing to tell it to stop.
 | K | Key-creation budget (#323) — *upstream of every row above: it bounds how fast new principals appear* | `POST /api/keys` **and** `POST /admin/keys/create`, after validation, the unlimited rule and the cap | account (exact) **and** trusted address, both must admit | 10 / account and 20 / address per 3600 s (`KEY_CREATION_ACCOUNT_LIMIT`, `KEY_CREATION_ADDRESS_LIMIT`, `KEY_CREATION_WINDOW_SECONDS`; null ⇒ that counter off) | JSON **429** + `Retry-After`; form flash + 303 | `key_creation_throttled` event; no `usage_logs` row |
 | K2 | Active-key cap (#323) | the same two routes, under a `users` row lock | non-admin account | 25 active keys (`KEY_MAX_ACTIVE_PER_ACCOUNT`; null ⇒ off); admins and single-user exempt | JSON **409**; form flash + 303 | none — an ordinary, visible quota |
 
-The nine default write-class tools (L3) are `create_note`, `edit_note`, `move_note`,
-`delete_note`, `set_frontmatter`, `write_file`, `delete_file`, `delete_empty_folder_tree` and
-`import_from_url` — every `_tracked` tool that changes vault files or directory
-structure — **plus `PUT /transfer/upload`**,
-which changes vault bytes without being a tool call at all. The opt-in
-`import_chatgpt_image` joins the write class and both buckets through one
-`_tracked` wrapper; it does not call another tracked write tool.
+Image import uses the write bucket when enabled.
+The thirteen default write-class tools (L3) are `create_note`, `edit_note`, `move_note`,
+`delete_note`, `set_frontmatter`, `write_file`, `delete_file`,
+`delete_empty_folder_tree`, `import_from_url`, since #428 `complete_task`, `update_task` and
+`add_task` (each publishes a note through `edit_note`'s envelope; all of one
+call's internal conflict retries are charged once, because the gates run once
+per `_tracked` call), and since #430 `move_task` (two publications, one per
+note, and **one** write token per call, like `move_note`'s rewrites: one move
+is one intent, owner decision Q7) — every `_tracked` tool that changes vault bytes and
+therefore amplifies into the next indexer pass — **plus `PUT /transfer/upload`**,
+which changes vault bytes without being a tool call at all.
 
 ## The principal is the grant, not the token, and not (client, user)
 
@@ -83,7 +87,13 @@ middleware, which binds a principal or answers 401/429. The failed-auth budget
 
 ## Gate order, and the invariant it preserves
 
-L2 → L3 → L4 → L5a/b → L5c (slots) → L6 (quota) → body → telemetry.
+L2 → L3 → L4 → L5a/b → L5c (slots) → L6 (quota) → write gate → body → telemetry.
+
+The **write gate** (#358) is not an admission gate: it runs `_require_write()`
+at the body boundary for the tools in `tool_permissions.WRITE_REQUIRED_TOOLS`
+and its refusal is the body's own (executed work, the `permission_denied`
+marker). Those bodies used to refuse as their first act, so the tokens and the
+quota slot a read-only write call spends are exactly what they were.
 
 - **A token is not a quota slot.** A rate token refills, so consuming one on a
   call a later gate refuses is correct — the refusal itself costs work. The
@@ -132,10 +142,11 @@ request rate.
 ## Two buckets, because velocity and destruction are different questions
 
 The general bucket is a **velocity** bound: it stops a hot loop and bounds the
-rate at which any work is created. It is *not* a blast-radius bound — 120
-deletes a minute empties a 2,577-note vault in about twenty minutes. The write
-bucket halves that. **Neither bucket bounds totality**; only the daily quota
-does, and only for the credentials it reaches.
+rate at which any work is created. It is *not* a blast-radius bound — the
+write bucket's 120 deletes a minute (the general bucket alone would allow 600)
+still empties a 2,577-note vault in about twenty minutes. **Neither bucket
+bounds totality**; only the daily quota does, and only for the credentials it
+reaches.
 
 > **Accepted limitation, owner-approved.** OAuth principals and pre-existing
 > NULL-limit API keys have **velocity bounds only** — no durable ceiling on
@@ -152,7 +163,7 @@ the [vault tools](vault-tools.md) disciplines are for.
 ## The write bucket follows the bytes, not the decorator
 
 `PUT /transfer/upload` publishes into the vault by redeeming a capability and
-**never passes through `_tracked`**. Bounding only the eight tools would
+**never passes through `_tracked`**. Bounding only the write tools would
 therefore leave the write rate escapable: mint capabilities at the general
 rate, then redeem them without limit.
 
@@ -213,12 +224,25 @@ renderer appending a single final line to the existing prose.
 What an agent actually receives when the general bucket refuses it:
 
 ```
-Error: this credential exceeded its general rate limit of 120 calls per minute, so the call was refused before it ran. Nothing was read, written, or counted against the daily quota. Retry in 3 seconds, or slow the calling loop down.
-MCP-REFUSAL {"code":"rate_limited","scope":"principal","limit":120,"limit_unit":"calls_per_minute","retry_after_seconds":3}
+Error: this credential exceeded its general rate limit of 600 calls per minute, so the call was refused before it ran. Nothing was read, written, or counted against the daily quota. Retry in 1 seconds, or slow the calling loop down.
+MCP-REFUSAL {"code":"rate_limited","scope":"principal","limit":600,"limit_unit":"calls_per_minute","retry_after_seconds":1}
 ```
 
 - The sentinel `MCP-REFUSAL` is **line-initial** and the JSON is **one line**,
   so the pair survives being quoted into a transcript.
+- **The line is line-safe** (#442 part A). `json.dumps(..., ensure_ascii=False)`
+  leaves U+0085, U+2028, U+2029, DEL, the rest of C1 and surrogates raw, and a
+  sentinel's `path` / `destination_path` is the *canonical* path, resolved
+  through any symlinked folder, so it can hold one without the caller ever
+  typing it. `refusals.line_safe_json` writes exactly that set as `\uXXXX`
+  after serializing (JSON already escapes C0). The decoded payload and field
+  order are unchanged, an ordinary payload renders **byte-identically**, and the
+  sentinel is the last element of both `split("\n")` and `splitlines()`. The
+  decode equality holds for Unicode scalars plus *isolated* surrogates (a
+  high-low pair would be joined by any JSON decoder). The refusal *prose* is
+  not escaped: a path printed there can still carry a raw break *before* the
+  sentinel, which is why the last line is the authoritative one (path
+  escaping in prose is #442 part B, parked).
 - A `str` tool gets prose plus that line; a **structured** tool gets the
   identical complete text in its declared error field through `refusal_result`,
   so both kinds expose the same fields and no output-schema validation can
@@ -289,9 +313,10 @@ exactly: the caller-facing **code** and the operator-facing **marker** answer
 different questions and are permitted to differ.
 
 Note what the cap is *not* for. #194's own verification **withdrew** the
-cost-amplification claim: Ollama truncates to the model context and OpenAI
-rejects over its token limit, so an over-long query was never a way to spend
-the operator's money. The reasons are an unbounded argument interpolated into a
+cost-amplification claim: Ollama truncates to the model context, TEI truncates
+likewise (the provider sends `truncate: true`) and OpenAI rejects over its
+token limit, so an over-long query was never a way to spend the operator's
+money. The reasons are an unbounded argument interpolated into a
 server-authored string (the #149 discipline), `tsquery` parsing on the single
 event loop (the #204 class), and — before L7 — an OpenAI deployment turning an
 over-long query into a raw provider error where the contract promises a typed
@@ -509,13 +534,13 @@ once, in `src/services/api_keys.py` (`resolve_create_limit`,
 
 **Why 5,000.** ~1,600 tool calls per 30 days across all credentials, so
 5,000/day is two orders of magnitude of headroom and cannot interrupt a real
-session, while a runaway stops the same day. At 120/min it takes ≥ 42 minutes
+session, while a runaway stops the same day. At 600/min it takes ≥ 8 minutes
 to spend. It binds only keys created after this shipped.
 
 ## Key creation is one budget across two representations (#323)
 
 Every new API key is a new `/mcp` principal, and a new principal starts with a
-full general (30) and write (15) burst. Until #323 only `POST /api/keys` was
+full general (120) and write (30) burst. Until #323 only `POST /api/keys` was
 throttled (5/min per address, slowapi); `POST /admin/keys/create` was not, so a
 session plus its CSRF token could script it and reset both per-principal
 buckets at will — and, with a blank limit field, skip the daily quota too.
@@ -657,6 +682,24 @@ against credential guessing; #194's own verification withdrew that (256-bit
 > failures / 5 minutes — no working client fails 60 times in 5 minutes), by
 > `MCP_AUTH_FAILURE_LIMIT=null`, and by the one WARNING naming the address the
 > first time a slot engages.
+
+## The CIMD document fetch: the failed-auth table, a second time (#357)
+
+`/authorize` with an `https://` client_id makes an outbound fetch that an
+unauthenticated caller can drive in single-user mode. In the reference
+deployment it sits behind SSO, but the app does not rely on that.
+`src/oauth/cimd.py` bounds it in this order, and a refusal spends nothing:
+1. A cache hit charges nothing.
+2. **Joining an in-progress fetch of the same URL** charges nothing. The join is evaluated before every cap, so it can never be refused by one.
+3. A 30 s per-URL cooldown after a failure.
+4. `OAUTH_CIMD_FETCHES_PER_ADDRESS_PER_MINUTE` (10, 1–120) on a fixed 4,096-slot table using **exactly** this section's algorithm. `rate_limits.salted_slot_index` is now the one shared definition, with its own per-process salt; slot 0 is reserved for no address; a fixed 60 s window; collisions merge and nothing is evicted, so address churn cannot refill a spent slot.
+5. At most one fetch in flight per slot.
+6. At most eight per process.
+
+The per-slot in-flight cap is the defence against one caller holding the pool
+with slow origins. Eight distinct slots can still fill it for up to 10 s (L11
+in [oauth and grants](oauth-and-grants.md)). The state is in-process, under
+the same `--workers 1` contract as everything else here.
 
 ## The panel login budget is keyed by account, exactly, and is not a lockout
 
@@ -905,10 +948,10 @@ the page to see. The full reading rules are in
 | `TRUSTED_PROXY_IPS` | `127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | The peers whose `X-Forwarded-*` headers are honoured — the address every control here keys on. CSV or JSON, stored canonicalised, empty trusts nobody. The only such control; uvicorn's is off. |
 | `PANEL_LOGIN_FAILURE_LIMIT` | `10` | Failed panel sign-ins one **account** may accrue per window before further attempts are refused without comparing the password. Null disables. |
 | `PANEL_LOGIN_FAILURE_WINDOW_SECONDS` | `900` | The window that budget is counted over. |
-| `MCP_RATE_LIMIT_PER_MINUTE` | `120` | Sustained tool calls per minute per principal. Null (with the burst) disables the general bucket. |
-| `MCP_RATE_LIMIT_BURST` | `30` | Capacity of the general bucket. |
-| `MCP_WRITE_RATE_LIMIT_PER_MINUTE` | `60` | Sustained vault-mutating calls per minute per principal (the nine default write tools, opt-in `import_chatgpt_image`, plus `PUT /transfer/upload`). |
-| `MCP_WRITE_RATE_LIMIT_BURST` | `15` | Capacity of the write bucket. |
+| `MCP_RATE_LIMIT_PER_MINUTE` | `600` | Sustained tool calls per minute per principal. Null (with the burst) disables the general bucket. |
+| `MCP_RATE_LIMIT_BURST` | `120` | Capacity of the general bucket. |
+| `MCP_WRITE_RATE_LIMIT_PER_MINUTE` | `120` | Sustained vault-mutating calls per minute per principal (the thirteen default write tools plus `PUT /transfer/upload`). |
+| `MCP_WRITE_RATE_LIMIT_BURST` | `30` | Capacity of the write bucket. |
 | `MCP_LIMITER_MAX_TRACKED_PRINCIPALS` | `10000` | Principals holding their own limiter entry before the shared overflow entry. |
 | `MCP_REFUSAL_LOG_INTERVAL_SECONDS` | `10` | How long one coalescing window stays open. |
 | `DEFAULT_DAILY_REQUEST_LIMIT` | `5000` | Daily quota a **newly created** key receives when the caller names none (omitted JSON field, blank form field). Null makes the limit **required** on create; unlimited is only ever an administrator's explicit request (#323). |
@@ -1030,11 +1073,35 @@ ending in a 500, shared with the panel and `/token`.
 
 | Class | Tools | Ceiling | Connections |
 | --- | --- | --- | --- |
-| `embedding` | `semantic_search` | 1 | 1 |
+| `embedding` | `semantic_search`, `hybrid_search` (#354, `CLASS_MAPPING_VERSION` 5) | 1 | 1 |
 | `vector` | `find_related` | 1 | 1 |
-| `write` | the nine default write-class tools (L3), opt-in `import_chatgpt_image` | 1 | 2 |
-| `scan` | `keyword_search`, `list_notes`, `get_tags`, `get_neighborhood`, `find_orphans`, `list_files` | 2 | 1 |
-| `light` | `read_note`, `read_file`, `get_recent`, `get_vault_guide`, `get_backlinks`, `get_links`, `request_upload`, `check_upload`, `request_download`, opt-in `inspect_chatgpt_file` | 4 | 1 |
+| `write` | the thirteen default write-class tools (L3; `complete_task`, `update_task`, `add_task` since #428, `CLASS_MAPPING_VERSION` 6; `move_task` since #430, `CLASS_MAPPING_VERSION` 7, one slot held through both of its publications) | 1 | 2 |
+| `scan` | `keyword_search`, `list_notes`, `get_tags`, `get_neighborhood`, `find_orphans`, `list_files`, `list_tasks` (#350, `CLASS_MAPPING_VERSION` 3), `get_changes` (#351, `CLASS_MAPPING_VERSION` 4), `task_agenda` (#428, `CLASS_MAPPING_VERSION` 6) | 2 | 1 |
+| `light` | `read_note`, `read_file`, `get_recent`, `get_vault_guide`, `get_backlinks`, `get_links`, `request_upload`, `check_upload`, `request_download` | 4 | 1 |
+
+`hybrid_search` makes the same embedding-provider round trip as
+`semantic_search`, so the two **share the one `embedding` slot**: under
+`queue`/`enforce` a burst of hybrid calls queues semantic calls (intended,
+one provider), and a call that degrades to keyword-only still held the slot —
+the class is per tool, not per outcome. Its database work is one session
+held only after the embedding returns, so one connection.
+
+A `rerank=true` call (#367) on either tool **stays in `embedding`**: the
+class is per tool, not per argument, so `CLASS_MAPPING_VERSION` does not
+move. The slot is held through the rerank exchange, which extends the hold by
+at most `RERANK_TIMEOUT_MS` (1.5 s by default, 30 s at most since #402); the database
+session is closed before the request is sent, so no connection is held during
+it. In `shadow` nothing waits, and the reranker client's two-connection pool
+is what bounds work in flight on the reranker. Readiness evidence gathered
+while reranking is in use mixes the two hold profiles, and the class version
+does not separate them (L7); read `make concurrency-report` with that in mind
+before promoting to `queue`. **Under `queue` or `enforce`, keep
+`RERANK_TIMEOUT_MS ≤ MCP_CONCURRENCY_WAIT_SECONDS × 1000`** unless that report
+passes over evidence including `rerank=true` traffic (#402, rerank-documents
+L10): with `MCP_CONCURRENCY_EMBEDDING=1`, one rerank call holding the sole
+`embedding` slot for 20 s makes a concurrent `semantic_search` /
+`hybrid_search` wait the 5 s tool wait and then, under `enforce`, be refused
+with `slot_timeout` (under `queue`, admitted with `overrun`).
 
 #261's `other` held 15 of the 25 tools and was pinned to 1. Raising it alone
 would let one tenant's scans hold every cheap-read slot, so it was split by
@@ -1043,6 +1110,12 @@ no intent — is ignored with one WARNING; any other value is refused at boot,
 naming `MCP_CONCURRENCY_LIGHT` and `MCP_CONCURRENCY_SCAN`. Unknown
 registrations cannot silently land in a class. `CLASS_MAPPING_VERSION` is part
 of the epoch, so rows from another classification never mix into one window.
+Mapping 8 includes empty folder deletion, optional image import and native file inspection.
+Mapping 7 added task moves. In mapping 6, the three task write tools publish a note through
+`edit_note`'s envelope and take `write`, and `task_agenda` reads one `note_tasks` snapshot like
+`list_tasks` and takes `scan`. A task write's internal conflict retries (at
+most 3 attempts) run inside the one admitted slot. Evidence from mapping
+earlier versions does not count toward a readiness report after the upgrade.
 
 A tool acquires class, tenant, principal and global counters in **one
 non-awaiting transition**, after the argument screens and before quota. A
@@ -1488,8 +1561,10 @@ means raising the multiplier's default and floor, never loosening the guard.
 - Past 10,000 principals the shared overflow entries lose per-principal
   attribution but not their counts.
 - **The defaults are guesses against a small sample** (~1,600 calls per 30
-  days). Every one of them is a setting; read `/admin/performance` for a week
-  before treating any as settled.
+  days). The velocity buckets were raised once already (2026-10-23: 120/30 →
+  600/120 general, 60/15 → 120/30 write) after a real agent scan of ~400 reads
+  at 8–13 calls/s was refused mid-task. Every one of them is a setting; read
+  `/admin/performance` for a week before treating any as settled.
 - A shared key is a shared bucket. Two agents on one credential contend,
   exactly as they do for the daily quota — an agent that deserves isolation
   deserves its own credential.

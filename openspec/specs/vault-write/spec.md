@@ -1,7 +1,8 @@
 # vault-write Specification
 
 ## Purpose
-TBD - created by archiving change vault-write-completion. Update Purpose after archive.
+The safety contract of every tool that changes vault bytes: atomic, anchored publication confirmed against the caller's current vault assignment, preconditions on the incumbent's hash, section addressing, size caps and refusal reporting, and (#351) the rule that recording a change-feed event never alters a write tool's result, outcome or ordering guarantees.
+
 ## Requirements
 ### Requirement: Atomic write invariant
 
@@ -739,6 +740,36 @@ author, chose the note that link appears to name. When one source's links
 cannot all be rewritten without one replacement destroying another's span,
 the whole move SHALL be refused before any rename or write, naming that
 source, rather than published as a set of successful rewrites.
+
+#### Scenario: A move would repair a link to a path ignored by note discovery
+
+- **WHEN** a move would rewrite a link to a file without the literal lowercase `.md` suffix
+- **THEN** preflight SHALL refuse it before changing files or the index
+- **AND** preflight SHALL also refuse a planned repair when the resolved destination exceeds the index path limit
+
+#### Scenario: A bare wikilink could resolve to a namesake after a move
+
+- **WHEN** a note in `A/` links to `A/Old.md` as `[[Old]]`, `A/New.md` exists and `A/Old.md` moves to `B/New.md` with link repair
+- **THEN** the repaired link SHALL resolve to `B/New.md` and preserve any anchor, alias and embed marker
+- **AND** the same guarantee SHALL hold when `A/New.md` was created after the last index pass
+- **AND** for a destination of `New.md` at the vault root it SHALL resolve to the root file
+
+#### Scenario: An encoded descendant Markdown link has a root namesake
+
+- **WHEN** a rewrite in `Area/Source.md` points to `Area/Child/My Note.md` and `Child/My Note.md` also exists
+- **THEN** the generated href SHALL be `./Child/My%20Note.md` before its existing anchor and SHALL resolve to the intended descendant
+
+#### Scenario: The resolver would drop part of a rewritten filename
+
+- **WHEN** a Markdown repair would generate a path such as `Quarter%20%231.md` or `Quarter.md.md` that resolves to `Quarter.md`
+- **THEN** preflight SHALL refuse the move before changing files or the index
+- **AND** an existing href with a lossy match SHALL NOT be rewritten as a reference to its shorter namesake
+
+#### Scenario: An inline code delimiter could hide a rewritten wikilink
+
+- **WHEN** a proposed wikilink target contains a backtick or line break
+- **THEN** the move SHALL be refused before publication
+- **AND** a Markdown-only repair MAY use a URI-encoded href that preserves the filename
 
 #### Scenario: Default leaves source-note bodies untouched
 
@@ -2064,3 +2095,21 @@ A result that publishes nothing SHALL report no hash: `edit_note(dry_run=true)`,
 - **WHEN** `edit_note(dry_run=true)` returns a diff
 - **THEN** the result SHALL NOT report a `content_hash`, because nothing was published
 
+### Requirement: Recording a change event SHALL NOT alter a write tool's result, outcome or ordering guarantees
+A write tool SHALL record its change event only after its confirmed publication has returned, so that no event write can sit between `_confirmed_publication`'s confirming read and the publication. Where the tool already writes the database for the mutation (today only `move_note`'s `notes_metadata` path update), the event SHALL be inserted in that same transaction, all or nothing. A failure there SHALL take the tool's existing "DB update failed; reindex will reconcile" path. Every other tool's event SHALL be appended in its own transaction. The tool's returned text, structured result, typed `BodyOutcome` and usage classification SHALL be identical whether the event write succeeds, times out on the feed lock, or fails. `move_note`'s existing partial-success warning about the database update is the one difference, and it is already part of that path. A dry run, a refused call, and a call that published nothing SHALL record no event.
+
+#### Scenario: Dry run
+- **WHEN** an agent calls `edit_note(..., dry_run=True)`
+- **THEN** no event SHALL be recorded
+
+#### Scenario: Refused precondition
+- **WHEN** `edit_note` is refused because `expected_hash` does not match
+- **THEN** no event SHALL be recorded
+
+#### Scenario: Event failure is invisible to the caller
+- **WHEN** `create_note` publishes and the event insert raises
+- **THEN** the tool SHALL return its ordinary success text and its usage row SHALL record the ordinary success outcome
+
+#### Scenario: move_note's event shares its metadata transaction
+- **WHEN** `move_note` succeeds
+- **THEN** its `moved` event and its `notes_metadata` path update SHALL be committed by the same transaction

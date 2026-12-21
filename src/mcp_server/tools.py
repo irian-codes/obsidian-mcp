@@ -2,8 +2,10 @@ import asyncio
 import base64
 import binascii
 import copy
+import dataclasses
 import enum
 import errno
+import hashlib
 import inspect
 import json
 import logging
@@ -13,8 +15,9 @@ import os
 import posixpath
 import re
 import stat
+import sys
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import wraps
@@ -41,6 +44,8 @@ from src.config import (
     MAX_MOVE_REWRITE_BYTES,
     MAX_NOTE_BYTES,
     MAX_SEARCH_QUERY_CHARS,
+    TASK_SIMILAR_SCAN_MAX,
+    TASK_TEXT_MAX_CHARS,
     max_move_rewrite_sources,
     settings,
 )
@@ -52,6 +57,7 @@ from src.mcp_server.auth import (
     current_permission,
     current_transport_queue_ms,
 )
+from src.mcp_server import task_render, tool_permissions
 from src.mcp_server.read_result import (
     ReadNoteResult,
     apply_metadata_budget,
@@ -62,18 +68,44 @@ from src.mcp_server.read_result import (
 from src.models.db import UsageLog
 from src.services import concurrency, empty_folders, rate_limits, refusals, security_events, timing
 from src.services.tool_outcomes import BodyOutcome, body_refusal as _body_refusal
-from src.services.embeddings import semantic_search
+from src.services.embeddings import (
+    eligible_vector_rows,
+    embedding_excluded,
+    rechunk_pending_count,
+    section_of,
+    semantic_search,
+    transition_line,
+)
+from src.services import hybrid as hybrid_service
+from src.services import rerank as rerank_service
+from src.services import search_confidence
+from src.services.embeddings import semantic_candidates
 from src.services.filters import apply_note_filters
 from src.services.quotas import admit as _admit_quota, quota_refusal_message
+from src.services.fts import aliases_text, rehead_tsvector_sql, tags_text
 from src.services.search import full_text_search
 from src.services.usage_params import render_usage_params
 from src.services.usage_stats import OVER_QUOTA_PARAM
-from src.services import transfer, vault_fs
+from src.services import change_feed, transfer, vault_fs
+from src.services import (
+    task_dates,
+    task_index,
+    task_line,
+    task_query,
+    task_recurrence,
+    task_rule,
+    task_write,
+)
+from src.services import task_settings as task_settings_service
+from src.services import tasks as tasks_service
+from src.services.note_hash import canonical_note_hash, canonical_note_text_strict
+from src.services.conflict_copies import is_conflict_copy
 from src.services.vault import (
     MAX_PATH_CHARS,
     VAULT_ROOT_NOT_READY_ERROR,
     VAULT_ROOT_OVERLAP_ERROR,
     VAULT_ROOT_UNEXAMINABLE_ERROR,
+    MutableTarget,
     UnconfirmedPublication,
     VaultAnchorUnavailable,
     VaultAssignmentChanged,
@@ -657,6 +689,80 @@ def _degradation_suffix(stale: bool, truncated: bool) -> str:
     return "".join(parts)
 
 
+# ── The section locator and the one-line preview (#355, design D6) ────────
+
+#: A joined heading path longer than this keeps its innermost components.
+_LOCATOR_PATH_MAX_CHARS = 160
+
+
+def _section_locator(section: dict | None) -> str:
+    """` · § "Parent/Child" (#7)`, ` · § (top of note)`, or `""`.
+
+    The path is one JSON string literal (`change_feed.quote`: C0/C1 controls,
+    DEL, U+2028/U+2029 escaped), so note text cannot close the quote and the
+    `(#N)` after it is server-authored. Over 160 characters, outer components
+    are dropped behind `…/` so the innermost heading is kept. `None` — a stale
+    row or a pre-034 row — renders nothing, i.e. exactly the pre-#355 line.
+    """
+    if not section:
+        return ""
+    ordinal = int(section.get("ordinal") or 0)
+    if ordinal <= 0:
+        return " · § (top of note)"
+    parts = [str(p) for p in section.get("path") or []]
+    joined = "/".join(parts)
+    if len(joined) > _LOCATOR_PATH_MAX_CHARS:
+        kept = parts[:]
+        while len(kept) > 1 and len("…/" + "/".join(kept)) > _LOCATOR_PATH_MAX_CHARS:
+            kept.pop(0)
+        joined = "…/" + "/".join(kept)
+        if len(joined) > _LOCATOR_PATH_MAX_CHARS:
+            joined = joined[: _LOCATOR_PATH_MAX_CHARS - 1] + "…"
+    return f" · § {change_feed.quote(joined)} (#{ordinal})"
+
+
+_CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f]")
+
+
+def _preview_line(text: str, limit: int = 200) -> str:
+    """A stored chunk as one preview line, from the **uncut** text (D6).
+
+    1. every maximal run of `str.isspace()` characters (CR, LF, tab, U+2028,
+       U+2029 included) becomes one space;
+    2. leading and trailing spaces are trimmed;
+    3. the remaining C0 controls, DEL and C1 controls are escaped as `\\uXXXX`;
+    4. the result is cut at `limit` characters.
+
+    Not `_one_line`, which escapes nothing. The caller appends its ellipsis.
+    """
+    spaced = "".join(" " if ch.isspace() else ch for ch in (text or ""))
+    collapsed = re.sub(" +", " ", spaced).strip(" ")
+    escaped = _CONTROL_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", collapsed)
+    return escaped[:limit]
+
+
+def _header_scalar(value: str) -> str:
+    """A caller- or note-supplied string echoed inside a result header, as
+    one escaped line (#355, Codex impl r1 M1): the inside of one JSON string
+    literal (`change_feed.quote` — newlines, C0/C1, DEL, U+2028/U+2029 and
+    `"` escaped), without its outer quotes. So a multiline query cannot push
+    the `index_transition:` line off the line after the header, or forge one
+    above it. The argument caps already bound its length."""
+    return change_feed.quote(value)[1:-1]
+
+
+def _with_transition(lines: list[str], pending: int) -> list[str]:
+    """`lines` with the `index_transition:` line directly after the header
+    (the first line), or unchanged at zero (#355, D4)."""
+    line = transition_line(pending)
+    if line is None:
+        return lines
+    header = lines[0]
+    if header.endswith("\n"):
+        return [header[:-1], line + "\n", *lines[1:]]
+    return [header, line, *lines[1:]]
+
+
 def _stale_source_line(path: str) -> str:
     """`find_related`'s one extra fact, which no per-row marker can express.
 
@@ -671,7 +777,7 @@ def _stale_source_line(path: str) -> str:
     # emitted on both: "these neighbours were computed from…" is nonsense above
     # an empty list, and the empty list is where this line does the most work.
     return (
-        f"**`{path}` changed after it was embedded**, so this search ran "
+        f"**`{_header_scalar(path)}` changed after it was embedded**, so this search ran "
         "against the vector of its previous content and answers a superseded "
         "question. The next embed pass repairs this on its own."
     )
@@ -884,6 +990,92 @@ async def _confirmed_publication(uid: int | None, publish):
         # started". Sharing it made the most expensive refusal in the server
         # invisible to the latency view.
         return _body_refusal(str(exc), _ANCHOR_LOST_AT_PUBLISH_MARKER), None
+
+
+# ── Change-feed events for confirmed publications (#351, design D3) ─────────
+
+
+def _content_event(kind: str, rel: str, data: bytes | None) -> "change_feed.Event":
+    """A `created` / `modified` event for bytes this call published, with the
+    canonical note hash (the one the index pass will store). Bytes that are
+    not UTF-8 carry no hash and `reason=not_indexable`."""
+    h = canonical_note_hash(data) if data is not None else None
+    return change_feed.Event(
+        kind, path=rel, content_hash=h,
+        reason=None if h is not None or data is None else change_feed.REASON_NOT_INDEXABLE,
+    )
+
+
+async def _record_note_events(uid: int | None, events) -> None:
+    """Record a file-only tool's events after its confirmed publication.
+
+    Only ever called after the publication returned, never between
+    `_confirmed_publication`'s confirming read and the write, and never on a
+    refusal, a dry run or an uncertain publication. Swallows everything: the
+    tool's text, `BodyOutcome` and usage classification are identical whether
+    this succeeds, times out on the feed lock or fails (the next pass records
+    the change as `human/sync`). The root binding is the root `_tracked`
+    resolved for this call (the request's own snapshot).
+    """
+    try:
+        root = _vault_root(uid)
+    except Exception:  # noqa: BLE001 - nothing to bind to; the pass rediscovers
+        return
+    await change_feed.record_tool_events(
+        list(events), root=root, session_factory=async_session, user_id=uid
+    )
+
+
+#: `replaced=` for a call that replaced an incumbent whose bytes it never read
+#: (an unguarded `write_file` overwrite, an over-cap incumbent): the gate
+#: assumes such bytes may have held a task (#432, design D2).
+_UNKNOWN_BYTES = object()
+
+
+def _gate_may_hold_tasks(replaced, published) -> bool:
+    """D2, both sides in one pass (run off the loop by the caller)."""
+    if published is not None and tasks_service.may_hold_tasks(published):
+        return True
+    if replaced is _UNKNOWN_BYTES:
+        return True
+    return replaced is not None and tasks_service.may_hold_tasks(replaced)
+
+
+async def _refresh_after_write(uid: int | None, target, *, replaced, published) -> None:
+    """A generic writer's best-effort task refresh (#432, design D1–D5).
+
+    Called after the confirmed publication **and after its change-feed
+    event**, inside the tool's `with target:` block, at most once per call.
+    `published` is the bytes published, or `task_index.ABSENT` after a
+    confirmed delete (the absence form, never gated). `replaced` is the
+    incumbent's bytes when the call read them, `_UNKNOWN_BYTES` when an
+    incumbent stood that it did not read, or None when there was none.
+
+    **Silent and never raises** (an `Exception`): the tool's response,
+    outcome and event are identical whatever happens here. Only the usage
+    row learns of it, through `task_refresh`, and only when a refresh was
+    attempted. A refresh that cannot run leaves the rows to the next pass.
+    """
+    try:
+        if published is not task_index.ABSENT:
+            if (
+                replaced is not None
+                and replaced is not _UNKNOWN_BYTES
+                and bytes(replaced) == bytes(published)
+            ):
+                return
+            try:
+                go = await asyncio.to_thread(_gate_may_hold_tasks, replaced, published)
+            except Exception:  # noqa: BLE001 - a gate fault costs a refresh
+                go = True
+            if not go:
+                return
+        refresh = await _refresh_task_rows(uid, target, published)
+        timing.record("task_refresh", refresh.usage)
+    except Exception:  # noqa: BLE001 - the write and its event stand regardless
+        # `refresh_note_tasks` never raises and logs its own lag; nothing else
+        # here can fail but `timing.record`. The next pass converges.
+        pass
 
 
 #: Exception type -> `(caller-facing message, usage_logs marker, event reason)`
@@ -1115,7 +1307,11 @@ def _response_size(result) -> int:
     """
     if isinstance(result, BaseModel):
         try:
-            return len(pydantic_core.to_json(result, fallback=str, indent=2).decode())
+            # The text block is the SDK's JSON with line separators escaped
+            # (#442 part A, `server.LineSafeJsonTextMetadata`); measure that.
+            return len(refusals.line_safe_text(
+                pydantic_core.to_json(result, fallback=str, indent=2).decode()
+            ))
         except Exception as exc:  # pragma: no cover — accounting never fails a call
             # `error_type` and no traceback: the failure is a serialisation of
             # the *result*, so its message and frames quote note content. The
@@ -1780,7 +1976,22 @@ def _tracked(
                     # shutdown must not be recorded as a tool failure or write a
                     # row.
                     try:
-                        result = await fn(*args, **kwargs)
+                        # The body-boundary write gate (#358, design D2): for a
+                        # tool in the one write-required registry — the same
+                        # object `tools/list` filters on — the read-only check
+                        # runs here, after every admission gate and exactly
+                        # where the body would start, so tokens and the quota
+                        # slot are spent as before and the refusal is the
+                        # body's own (same marker, event and outcome). Looked
+                        # up per call, so the registry is the live source. The
+                        # in-body `_require_write()` calls stay as defence in
+                        # depth.
+                        gate = (
+                            _require_write()
+                            if tool_name in tool_permissions.WRITE_REQUIRED_TOOLS
+                            else None
+                        )
+                        result = gate if gate is not None else await fn(*args, **kwargs)
                     except Exception as exc:
                         # Guarded: a `transforms` entry that raises on a value
                         # the body already choked on must not become the
@@ -1889,8 +2100,43 @@ def _tracked(
         # than asserted.
         wrapper.__tracked_tool__ = tool_name
         wrapper.__concurrency_class__ = resource_class or concurrency.TOOL_CLASSES.get(tool_name)
+        # Read by `production_write_bucket_tools()` (#343): the write-bucket
+        # membership, stamped on the wrapper rather than collected into a
+        # module-level set. The first design had the decorator append to a
+        # global `WRITE_BUCKET_TOOLS`; Codex's spec review (round 1, MAJOR)
+        # pointed out that test modules decorate probes with
+        # `_tracked(write_class=True)` at import, so that set would carry
+        # `write_probe` / `rate_probe_write` and depend on collection order.
+        wrapper.__write_class__ = write_class
         return wrapper
     return decorator
+
+
+def production_write_bucket_tools() -> frozenset[str]:
+    """The names of the tools this module registers with ``write_class=True``.
+
+    This is the write-bucket set as the code defines it, derived for
+    `tests/test_issue_343_tool_metadata.py`, which reconciles the published
+    `destructiveHint` annotations against it rather than against a list kept
+    in the test. Only callables that are attributes of *this* module and whose
+    `__module__` is this module count — `functools.wraps` copies the
+    implementation's module onto the wrapper — so a probe a test module
+    decorates with `_tracked(write_class=True)` (``write_probe`` in
+    `tests/test_concurrency_provenance.py`, ``rate_probe_write`` in
+    `tests/test_mcp_rate_limits.py`), or one it decorates under a production
+    tool's name, is never enumerated. It consults nothing registered on the MCP
+    server; the test cross-checks the result against the registry and against
+    `concurrency.TOOL_CLASSES`.
+    """
+    module = sys.modules[__name__]
+    names: set[str] = set()
+    for value in vars(module).values():
+        if getattr(value, "__module__", None) != __name__:
+            continue
+        tool_name = getattr(value, "__tracked_tool__", None)
+        if tool_name and getattr(value, "__write_class__", False):
+            names.add(tool_name)
+    return frozenset(names)
 
 
 # The tool this impl backs is registered as `keyword_search` (server.py takes
@@ -1924,10 +2170,113 @@ async def search_notes_impl(
         )
     if not results:
         return f"No results for '{query}'"
-    lines = [f"Found {len(results)} results for '{query}':\n"]
+    return render_keyword_results(query, results)
+
+
+async def _enter_keyword_generation(session) -> None:
+    """The two statements every keyword-vector writer opens with (#344, D6):
+    the index generation lock — before any row lock, the documented order —
+    and the keyword fingerprint re-read under it, which raises on a mismatch.
+    `move_note`'s metadata transaction calls this first, because the title it
+    rewrites is inside the vector. A module-level seam so the offline move
+    tests, which script a fake session by statement order, can stand it down;
+    the real behaviour is pinned on PostgreSQL in
+    `tests/integration/test_keyword_ranking_pg.py`.
+    """
+    from src.services.index_state import acquire_generation_lock
+    from src.services.indexer import (  # local: avoids a cycle
+        _assert_fts_generation_current,
+    )
+
+    await acquire_generation_lock(session)
+    await _assert_fts_generation_current(session)
+
+
+_LINE_BREAKS_AND_SPACE_RE = re.compile(r"\s+")
+
+
+def _one_line(value: str) -> str:
+    """Note-controlled text rendered as exactly one line (Codex C-2).
+
+    `ts_headline` keeps the excerpt's newlines and markdown, so a note body
+    holding `\n- **Forged Note** (`x.md`) — rank: 1.000 …` would otherwise
+    print a line indistinguishable from a server-authored result row. Every
+    run of whitespace — `\r`, `\n`, U+2028/U+2029, tabs — becomes one space;
+    nothing else is changed, so the text is still not cut or marked.
+    """
+    return _LINE_BREAKS_AND_SPACE_RE.sub(" ", value).strip()
+
+
+def render_keyword_results(query: str, results: list[dict]) -> str:
+    """The `keyword_search` text form (#344, design D4).
+
+    The header carries the `all` and `any` counts and the count of rows
+    without a stored excerpt **always, including zero** (#200's rule: an
+    absent token is not evidence of absence), plus `snippets: first N` when
+    the page is longer than the snippet cap. Per row, `match`, `matched_in`
+    and `terms` ride the first line; the second line is `snippet:` (the
+    highlighted fragments, `«»`) or `head:` (the excerpt's leading words, when
+    the excerpt held no highlight — a title/alias match, or a match beyond the
+    stored excerpt). A row with no stored excerpt has no second line and is
+    counted; a row beyond the cap carries neither; a row whose stored excerpt
+    is empty (a note with no body) has no second line and is not counted. The
+    snippet is a note-controlled field: never cut or marked by the server,
+    and rendered on one line (whitespace runs, line breaks included, become
+    one space) so a note cannot forge a result row. `matched_in` names the
+    parts — `title` (title or aliases), `tags`, `body` — that alone match,
+    comma-joined; a split match names its first minimal combination
+    (`title+tags`, `title+body`, `tags+body`, else `title+tags+body`), and a
+    tags-only or split match renders `head:` (tags are not in the excerpt,
+    #391). `rank` is
+    rendered with three significant digits, not three decimals (#380): a
+    body-only cover under the default weights is on the order of 1e-4, which
+    `.3f` printed as `0.000` beside an `any` row's `2.66` — seven apparent
+    ties under one apparent strong hit.
+    """
+    cap = settings.keyword_snippet_rows
+    all_count = sum(1 for r in results if r.get("match") == "all")
+    any_count = len(results) - all_count
+    computed = [r for r in results if "has_excerpt" in r]
+    no_excerpt = sum(1 for r in computed if not r["has_excerpt"])
+    header = (
+        f"Found {len(results)} results for '{query}' — all terms: {all_count}, "
+        f"any term: {any_count} — without excerpt: {no_excerpt}"
+    )
+    if cap == 0:
+        header += " — snippets: off"
+    elif len(results) > cap:
+        header += f" — snippets: first {cap}"
+    lines = [header + ":\n"]
     for r in results:
         tags_str = f" [{', '.join(r['tags'])}]" if r.get("tags") else ""
-        lines.append(f"- **{r['title']}** (`{r['path']}`){tags_str} — rank: {r['rank']:.3f}")
+        line = (
+            f"- **{r['title']}** (`{r['path']}`){tags_str} — rank: {r['rank']:.3g}"
+            f" — match: {r.get('match', 'all')}"
+        )
+        if r.get("matched_in"):
+            line += f" — matched_in: {','.join(r['matched_in'])}"
+        terms = r.get("matched_terms")
+        if terms:
+            line += f" — terms: {terms[0]}/{terms[1]}"
+        lines.append(line)
+        # Three states, decided by identity, never truthiness (#391, Codex r1
+        # m1): a snippet; a computed head (a string — the empty string for a
+        # note with no body, which renders no line and is not a missing
+        # excerpt); or nothing computed (`None`: beyond the cap, or a NULL
+        # excerpt, counted in the header).
+        snippet, head = r.get("snippet"), r.get("head")
+        if snippet is not None:
+            lines.append(f"  snippet: {_one_line(snippet)}")
+        elif head is not None and head != "":
+            lines.append(f"  head: {_one_line(head)}")
+    if no_excerpt:
+        lines.append(
+            f"\n**{no_excerpt} of these notes {'has' if no_excerpt == 1 else 'have'} "
+            "no stored excerpt yet** (indexed before this version), so no snippet "
+            "is shown for them; ranking is unaffected. One run of "
+            "`make rebuild-tsvectors` (or the Kubernetes rebuild Job) stores one "
+            "for every note."
+        )
     return "\n".join(lines)
 
 
@@ -2236,12 +2585,163 @@ async def read_note_impl(
 
 
 
-@_tracked("list_notes", ["folder", "limit", "tags", "frontmatter"])
+# ── `since` / `until` / `order_by` / `cursor` on the two listings (#351, D8) ──
+
+_NOTE_ORDERS = {"mtime": "modified", "content_changed": "changed"}
+NOTE_CURSOR_VERSION = 1
+NOTE_CURSOR_MAX_CHARS = 8192
+_NOTE_WINDOW_CHAR_CAPS = {
+    "since": change_feed.MAX_BOUND_CHARS,
+    "until": change_feed.MAX_BOUND_CHARS,
+    "order_by": 32,
+    "cursor": NOTE_CURSOR_MAX_CHARS,
+}
+
+
+class _NoteWindowRefused(Exception):
+    def __init__(self, prose: str):
+        super().__init__(prose)
+        self.prose = prose
+
+
+def _note_window_requested(since, until, order_by, cursor) -> bool:
+    """Whether the call used any of the four #351 parameters. A call that used
+    none issues the pre-#351 statement and returns its exact bytes."""
+    return any(v is not None for v in (since, until, order_by, cursor))
+
+
+def _note_filters_digest(folder, tags, frontmatter, since, until) -> str:
+    """`f`: the call's normalised filters (`limit` and `order_by` excluded —
+    the order is its own field)."""
+    normalised = json.dumps(
+        {
+            "folder": folder or "",
+            "tags": sorted(set(tags or [])),
+            "frontmatter": frontmatter or {},
+            "since": since.isoformat() if since else "",
+            "until": until.isoformat() if until else "",
+        },
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str,
+    )
+    return hashlib.sha256(normalised.encode("utf-8")).hexdigest()[:16]
+
+
+def encode_note_cursor(*, order: str, time_us: int, path: str, filters: str,
+                       owner: str) -> str:
+    """The `more: cursor=` token: list-tasks' envelope (`_b64url` over compact
+    JSON) and its owner discriminator, carrying the keyset of the last row."""
+    payload = {"v": NOTE_CURSOR_VERSION, "o": order, "t": time_us, "p": path,
+               "f": filters, "w": owner}
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return _b64url(raw.encode("utf-8"))
+
+
+def decode_note_cursor(token: str, *, order: str, filters: str, owner: str) -> tuple[int, str]:
+    """`(time_us, path)` of a valid cursor for exactly this call; raises
+    `_NoteWindowRefused` on any mismatch (version, order, filters, owner) or
+    on a token that does not decode."""
+    foreign = _NoteWindowRefused(
+        "cursor does not belong to this query (other filters, another order, "
+        "another owner, or not a cursor this server issued); start without one."
+    )
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", token or ""):
+            raise ValueError("alphabet")
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, binascii.Error, UnicodeDecodeError):
+        raise foreign from None
+    if not isinstance(payload, dict) or set(payload) != {"v", "o", "t", "p", "f", "w"}:
+        raise foreign
+    v, o, t, p, f, w = (payload[k] for k in ("v", "o", "t", "p", "f", "w"))
+    if type(v) is not int or v != NOTE_CURSOR_VERSION:
+        raise foreign
+    if o != order or f != filters or w != owner:
+        raise foreign
+    if type(t) is not int or not -(2**62) < t < 2**62:
+        raise foreign
+    if (not isinstance(p, str) or not p or len(p) > MAX_PATH_CHARS
+            or "\x00" in p or not is_encodable(p)):
+        raise foreign
+    return t, p
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _to_us(value: datetime) -> int:
+    delta = value - _EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _from_us(value: int) -> datetime:
+    from datetime import timedelta
+
+    return _EPOCH + timedelta(microseconds=value)
+
+
+async def _note_window(tool, columns, *, folder, tags, frontmatter, since, until,
+                       order_by, cursor, limit, uid):
+    """The bounded listing: `order_by`'s column DESC, `file_path` ASC, bounds
+    on that column (NULL excluded), keyset continuation
+    `col < t OR (col = t AND file_path > p)`, and a `limit + 1` fetch."""
+    from sqlalchemy import and_, or_, select
+    from src.models.db import NoteMetadata
+
+    order = "mtime" if order_by is None else order_by
+    if order not in _NOTE_ORDERS:
+        raise _NoteWindowRefused(
+            f"{tool}: `order_by` must be \"mtime\" or \"content_changed\", "
+            f"not {str(order_by)[:32]!r}."
+        )
+    try:
+        lo, hi = change_feed.parse_window(since, until, tool=tool)
+    except change_feed.BoundError as e:
+        raise _NoteWindowRefused(str(e)) from None
+    filters = _note_filters_digest(folder, tags, frontmatter, lo, hi)
+    owner = _task_owner_discriminator(uid)
+    col = (NoteMetadata.modified_at if order == "mtime"
+           else NoteMetadata.content_changed_at)
+    stmt = select(*columns, col.label("window_time")).where(col.is_not(None))
+    stmt = apply_note_filters(stmt, folder=folder, tags=tags,
+                              frontmatter=frontmatter, user_id=uid)
+    if lo is not None:
+        stmt = stmt.where(col >= lo)
+    if hi is not None:
+        stmt = stmt.where(col < hi)
+    if cursor is not None:
+        t_us, p = decode_note_cursor(cursor, order=order, filters=filters, owner=owner)
+        t = _from_us(t_us)
+        stmt = stmt.where(or_(col < t, and_(col == t, NoteMetadata.file_path > p)))
+    stmt = stmt.order_by(col.desc(), NoteMetadata.file_path.asc()).limit(limit + 1)
+    async with async_session() as session:
+        rows = (await session.execute(stmt)).all()
+    next_cursor = None
+    if len(rows) > limit:
+        rows = rows[:limit]
+        last = rows[-1]
+        next_cursor = encode_note_cursor(
+            order=order, time_us=_to_us(last.window_time), path=last.file_path,
+            filters=filters, owner=owner,
+        )
+    return SimpleNamespace(rows=rows, next_cursor=next_cursor,
+                           label=_NOTE_ORDERS[order])
+
+
+@_tracked(
+    "list_notes",
+    ["folder", "limit", "tags", "frontmatter", "since", "until", "order_by", "cursor"],
+    arg_char_caps=_NOTE_WINDOW_CHAR_CAPS,
+)
 async def list_notes_impl(
     folder: str = "",
     limit: int = 50,
     tags: list[str] | None = None,
     frontmatter: dict | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    order_by: str | None = None,
+    cursor: str | None = None,
 ) -> str:
     """List notes in a vault folder, sourced from the index."""
     from sqlalchemy import select
@@ -2249,6 +2749,29 @@ async def list_notes_impl(
 
     limit = _clamp_limit(limit)
     uid = current_user_id.get()
+    if _note_window_requested(since, until, order_by, cursor):
+        # #351, D8: any new parameter switches to the bounded, keyset-paged
+        # path. A call with none of them keeps today's statement and bytes.
+        try:
+            window = await _note_window(
+                "list_notes",
+                (NoteMetadata.file_path, NoteMetadata.file_size),
+                folder=folder or None, tags=tags, frontmatter=frontmatter,
+                since=since, until=until, order_by=order_by, cursor=cursor,
+                limit=limit, uid=uid,
+            )
+        except _NoteWindowRefused as refused:
+            return _body_refusal(refused.prose, "invalid_argument")
+        if not window.rows:
+            return f"No markdown files in '{folder or '/'}' in that window"
+        lines = [f"Found {len(window.rows)} notes in '{folder or '/'}' "
+                 f"(by {window.label} time):\n"]
+        for n in window.rows:
+            mod = n.window_time.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            lines.append(f"- `{n.file_path}` ({n.file_size or 0:,}B, {window.label} {mod})")
+        if window.next_cursor:
+            lines.append(f"\nmore: cursor={window.next_cursor}")
+        return "\n".join(lines)
     async with async_session() as session:
         # Only the columns the listing renders (#280, D6); `file_path` breaks
         # exact `modified_at` ties so membership and order at the LIMIT no
@@ -2310,12 +2833,20 @@ async def get_tags_impl(limit: int = 50) -> str:
     return "\n".join(lines)
 
 
-@_tracked("get_recent", ["limit", "folder", "tags", "frontmatter"])
+@_tracked(
+    "get_recent",
+    ["limit", "folder", "tags", "frontmatter", "since", "until", "order_by", "cursor"],
+    arg_char_caps=_NOTE_WINDOW_CHAR_CAPS,
+)
 async def get_recent_impl(
     limit: int = 20,
     folder: str | None = None,
     tags: list[str] | None = None,
     frontmatter: dict | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    order_by: str | None = None,
+    cursor: str | None = None,
 ) -> str:
     """Recently modified notes."""
     from sqlalchemy import select
@@ -2323,6 +2854,28 @@ async def get_recent_impl(
 
     limit = _clamp_limit(limit)
     uid = current_user_id.get()
+    if _note_window_requested(since, until, order_by, cursor):
+        try:
+            window = await _note_window(
+                "get_recent",
+                (NoteMetadata.file_path, NoteMetadata.title, NoteMetadata.tags),
+                folder=folder, tags=tags, frontmatter=frontmatter,
+                since=since, until=until, order_by=order_by, cursor=cursor,
+                limit=limit, uid=uid,
+            )
+        except _NoteWindowRefused as refused:
+            return _body_refusal(refused.prose, "invalid_argument")
+        if not window.rows:
+            return "No recent notes found in that window"
+        heading = "modified" if window.label == "modified" else "content-changed"
+        lines = [f"Last {len(window.rows)} {heading} notes:\n"]
+        for n in window.rows:
+            when = n.window_time.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            tags_str = f" [{', '.join(n.tags)}]" if n.tags else ""
+            lines.append(f"- `{n.file_path}` — {n.title}{tags_str} ({window.label} {when})")
+        if window.next_cursor:
+            lines.append(f"\nmore: cursor={window.next_cursor}")
+        return "\n".join(lines)
     async with async_session() as session:
         # Only the columns the listing renders (#280, D6), with the same
         # `file_path` tie-break as `list_notes`.
@@ -2344,7 +2897,13 @@ async def get_recent_impl(
 
     lines = [f"Last {len(notes)} modified notes:\n"]
     for n in notes:
-        mod = n.modified_at.strftime("%Y-%m-%d %H:%M") if n.modified_at else "unknown"
+        # Explicitly UTC, like `list_notes`, and labelled: a bare HH:MM is read
+        # as the reader's local time, which an agent then reports to a person.
+        mod = (
+            n.modified_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            if n.modified_at
+            else "unknown"
+        )
         tags_str = f" [{', '.join(n.tags)}]" if n.tags else ""
         lines.append(f"- `{n.file_path}` — {n.title}{tags_str} (modified {mod})")
     return "\n".join(lines)
@@ -2352,7 +2911,7 @@ async def get_recent_impl(
 
 @_tracked(
     "semantic_search",
-    ["query", "limit", "folder", "tags", "frontmatter"],
+    ["query", "limit", "folder", "tags", "frontmatter", "rerank"],
     arg_char_caps={"query": MAX_SEARCH_QUERY_CHARS},
 )
 async def semantic_search_impl(
@@ -2361,6 +2920,7 @@ async def semantic_search_impl(
     folder: str | None = None,
     tags: list[str] | None = None,
     frontmatter: dict | None = None,
+    rerank: bool = False,
 ) -> str:
     """Vector similarity search over the configured embedding provider's vectors.
 
@@ -2373,6 +2933,8 @@ async def semantic_search_impl(
     """
     limit = _clamp_limit(limit, _MAX_SEMANTIC_RESULTS)
     uid = current_user_id.get()
+    if rerank:
+        return await _semantic_search_reranked(query, limit, folder, tags, frontmatter, uid)
     try:
         async with async_session() as session:
             results = await semantic_search(
@@ -2384,59 +2946,40 @@ async def semantic_search_impl(
                 frontmatter=frontmatter,
                 user_id=uid,
             )
+            # Same `REPEATABLE READ, READ ONLY` transaction as the vector
+            # query, so the transition count describes the index this page
+            # was ranked against (#355, D4). Owner-scoped.
+            pending = await rechunk_pending_count(session, uid)
     except refusals.ProviderInputTooLarge as exc:
-        # The provider refused the input against **its own** token limit,
-        # which `MAX_SEARCH_QUERY_CHARS` cannot promise: 8,192 characters of a
-        # densely-tokenizing script still exceed it. The caller sees the same
-        # `argument_too_long` code it would have seen from the character cap,
-        # carrying the provider's stated reason, so there is one actionable
-        # failure mode for "the query was too large" rather than a raw
-        # provider error.
-        #
-        # **The marker is different, and post-body.** This branch is reached
-        # only after the body ran, resolved a vault and made a network round
-        # trip, so `provider_input_rejected` stays out of the pre-body refusal
-        # predicate: enumerating it would drop a real provider round trip out
-        # of the latency percentiles. The caller-facing code and the
-        # operator-facing marker answer different questions and are permitted
-        # to differ — here they do.
-        return BodyOutcome(
-            "Error: the embedding provider refused this query as too large "
-            f"for its own input limit: {exc.reason} The query is under "
-            f"{MAX_SEARCH_QUERY_CHARS} characters, but a character cap cannot "
-            "promise a token limit. Send a shorter query.",
-            refusals.Refusal(
-                code=refusals.ARGUMENT_TOO_LONG,
-                scope="provider",
-                # **No `limit` and no `limit_unit`.** The limit that actually
-                # fired is the provider's, it is a *token* limit, and this
-                # server does not know its value — the provider states it in
-                # prose or not at all. Quoting `MAX_SEARCH_QUERY_CHARS` here
-                # (the previous shape) told a parsing agent that a
-                # 8,192-character bound had been exceeded by a query that was
-                # under it, which is a machine-readable falsehood: an agent
-                # trimming to that number would be refused again, identically.
-                # The prose still explains *why* the character cap did not
-                # catch it; the payload asserts nothing it cannot support.
-                limit=None,
-                limit_unit=None,
-            ),
-            marker=_PROVIDER_INPUT_REJECTED_MARKER,
-        )
+        return _semantic_provider_refusal(exc)
+    # #389 (D1): the first row of the ordered, deduplicated candidate list
+    # (`results[0]` is the overfetch's first row; the cut to `limit` keeps it).
+    confidence = _semantic_confidence(results[0]["similarity"] if results else None)
+    conf_token = search_confidence.token(confidence)
+    # The legacy page has no character budget, so the hint is unconditional
+    # here (D4): it can cost no row. Directly after the header — and after the
+    # `index_transition:` line, which `_with_transition` puts after line 0.
+    hint = [search_confidence.SEMANTIC_LOW_CONFIDENCE_HINT] if confidence == "low" else []
     if not results:
-        return f"No semantic results for '{query}' (embeddings may still be building)"
+        return "\n".join(_with_transition(
+            [f"No semantic results for '{_header_scalar(query)}' (embeddings may still be "
+             f"building) — {conf_token}", *hint],
+            pending,
+        ))
     stale_count = sum(1 for r in results if r["stale"])
     truncated_count = sum(1 for r in results if r["embedding_truncated"])
-    lines = [
-        f"Found {len(results)} semantic matches for '{query}' — "
-        f"{stale_count} stale, {truncated_count} truncated:\n"
-    ]
+    header = (
+        f"Found {len(results)} semantic matches for '{_header_scalar(query)}' — "
+        f"{stale_count} stale, {truncated_count} truncated — {conf_token}:"
+    )
+    lines = [header, hint[0] + "\n"] if hint else [header + "\n"]
     for r in results:
         tags_str = f" [{', '.join(r['tags'])}]" if r.get("tags") else ""
         lines.append(
             f"- **{r['title']}** (`{r['path']}`){tags_str} — "
             f"similarity: {r['similarity']:.3f}"
             f"{_degradation_suffix(r['stale'], r['embedding_truncated'])}"
+            f"{_section_locator(r.get('section'))}"
         )
         # `chunk` is `None` for a stale row — the service withholds it there,
         # so no caller can obtain the superseded text at all. The substitute is
@@ -2447,9 +2990,839 @@ async def semantic_search_impl(
         if r["chunk"] is None:
             lines.append(f"  > {_STALE_PREVIEW_NOTICE}")
         else:
-            lines.append(f"  > {r['chunk'][:200]}...")
+            lines.append(f"  > {_preview_line(r['chunk'], 200)}...")
     lines.extend(_degradation_footer(stale_count, truncated_count))
-    return "\n".join(lines)
+    return "\n".join(_with_transition(lines, pending))
+
+
+async def _semantic_search_reranked(query, limit, folder, tags, frontmatter, uid):
+    """`semantic_search(rerank=true)` (#367, D4–D11). The candidates come
+    from the shared `semantic_candidates` service inside the session; the
+    session is **closed** before the rerank exchange (no pooled connection is
+    held during it); the page is rendered in the quoted-object encoding on
+    success and on every fallback alike."""
+    try:
+        async with async_session() as session:
+            found = await semantic_candidates(
+                session,
+                query,
+                limit=limit,
+                folder=folder,
+                tags=tags,
+                frontmatter=frontmatter,
+                user_id=uid,
+            )
+            # The same snapshot as the vector query (#355, D4), owner-scoped,
+            # read before the session closes and the rerank hop begins.
+            pending = await rechunk_pending_count(session, uid)
+    except refusals.ProviderInputTooLarge as exc:
+        # Nothing was searched, so there is no reason code and no candidate
+        # count; the row still says the page was not reranked (verifier V4),
+        # beside the refusal's own `provider_input_rejected` marker.
+        timing.record("reranked", False)
+        return _semantic_provider_refusal(exc)
+    candidates = found.rows
+    # #389 (D1, D6): taken from the candidate list before rerank, so
+    # `rerank=true` and `rerank=false` carry the same value.
+    confidence = _semantic_confidence(candidates[0]["similarity"] if candidates else None)
+    # #402 (rerank-documents D1–D4): per-chunk documents, every candidate's
+    # primary first, the per-note maximum; the winning chunk's preview and
+    # locator on a reranked row.
+    groups = rerank_service.semantic_document_groups(candidates)
+    outcome = await rerank_service.rerank_groups(query, [[d.text for d in g] for g in groups])
+    if outcome.reranked:
+        candidates = [
+            _semantic_winner_row(r, g[b]) if b > 0 else r
+            for r, g, b in zip(candidates, groups, outcome.best)
+        ]
+    page = [candidates[i] for i in outcome.order][:limit]
+    scores = [outcome.scores[i] for i in outcome.order][:limit] if outcome.reranked else None
+    rendered, paths = render_semantic_rerank_results(query, page, outcome, scores=scores,
+                                                     pending=pending, confidence=confidence)
+    _record_rerank(outcome)
+    timing.record_results(paths)
+    return rendered
+
+
+def _record_confidence(confidence: str, top_similarity: float | None) -> None:
+    """#389 (D7): on every page of both tools, whatever the threshold —
+    `confidence`, and `top_similarity` (three decimals) when a candidate
+    existed. Neither is an `error` marker; a refusal records neither."""
+    timing.record("confidence", confidence)
+    if top_similarity is not None:
+        timing.record("top_similarity", round(float(top_similarity), 3))
+
+
+def _semantic_confidence(top_similarity: float | None) -> str:
+    """`semantic_search`'s token (#389, D1): no keyword arm, so
+    `keyword_all` is 0. Records the usage keys as a side effect."""
+    value = search_confidence.confidence(
+        0, top_similarity, settings.search_low_confidence_similarity)
+    _record_confidence(value, top_similarity)
+    return value
+
+
+def _semantic_winner_row(r: dict, doc) -> dict:
+    """#402 (D4): a reranked `semantic_search` row whose winning document is a
+    non-primary chunk shows that chunk's preview and locator — its recorded
+    section, or none (never the primary's). Every other field is kept."""
+    if doc.chunk is None:
+        return r
+    return {
+        **r,
+        "chunk": doc.chunk["chunk_text"],
+        "chunk_index": doc.chunk["chunk_index"],
+        "section": doc.chunk["section"],
+    }
+
+
+def _record_rerank(outcome) -> None:
+    """D10: the rerank keys on the usage row. `reranked: false` is not an
+    error marker — the call returned an honest, labelled page."""
+    timing.record("reranked", outcome.reranked)
+    if not outcome.reranked:
+        timing.record("rerank_reason", outcome.reason)
+    if outcome.ms is not None:
+        timing.record("rerank_ms", int(outcome.ms))
+    timing.record("rerank_candidates", outcome.candidates)
+    # #402: the documents allocated (≤ RERANK_MAX_DOCUMENTS).
+    timing.record("rerank_documents", outcome.documents)
+
+
+def _semantic_provider_refusal(exc: refusals.ProviderInputTooLarge):
+    """The `argument_too_long` refusal for a query the provider rejected,
+    on both `semantic_search` paths (no rerank token: nothing was searched)."""
+    # The provider refused the input against **its own** token limit,
+    # which `MAX_SEARCH_QUERY_CHARS` cannot promise: 8,192 characters of a
+    # densely-tokenizing script still exceed it. The caller sees the same
+    # `argument_too_long` code it would have seen from the character cap,
+    # carrying the provider's stated reason, so there is one actionable
+    # failure mode for "the query was too large" rather than a raw
+    # provider error.
+    #
+    # **The marker is different, and post-body.** This branch is reached
+    # only after the body ran, resolved a vault and made a network round
+    # trip, so `provider_input_rejected` stays out of the pre-body refusal
+    # predicate: enumerating it would drop a real provider round trip out
+    # of the latency percentiles. The caller-facing code and the
+    # operator-facing marker answer different questions and are permitted
+    # to differ — here they do.
+    return BodyOutcome(
+        "Error: the embedding provider refused this query as too large "
+        f"for its own input limit: {exc.reason} The query is under "
+        f"{MAX_SEARCH_QUERY_CHARS} characters, but a character cap cannot "
+        "promise a token limit. Send a shorter query.",
+        refusals.Refusal(
+            code=refusals.ARGUMENT_TOO_LONG,
+            scope="provider",
+            # **No `limit` and no `limit_unit`.** The limit that actually
+            # fired is the provider's, it is a *token* limit, and this
+            # server does not know its value — the provider states it in
+            # prose or not at all. Quoting `MAX_SEARCH_QUERY_CHARS` here
+            # (the previous shape) told a parsing agent that a
+            # 8,192-character bound had been exceeded by a query that was
+            # under it, which is a machine-readable falsehood: an agent
+            # trimming to that number would be refused again, identically.
+            # The prose still explains *why* the character cap did not
+            # catch it; the payload asserts nothing it cannot support.
+            limit=None,
+            limit_unit=None,
+        ),
+        marker=_PROVIDER_INPUT_REJECTED_MARKER,
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# hybrid_search (#354): rendering (D6) and the response bound (D7)
+# ══════════════════════════════════════════════════════════════════════════
+#
+# Every note-controlled value (title, path, each tag, the preview) and the
+# echoed query is a JSON string literal under the `get_changes` rule
+# (`change_feed.quote`), inside a fixed-key object that always ends with the
+# `preview` literal. The object therefore always ends with an unescaped `"}`,
+# which no literal can contain, and every server-authored field follows the
+# separator `"} — `. A note can forge neither a row (no literal holds a line
+# break) nor a field on its own row (no note text is outside quotes).
+#
+# Every length below is a **rendered** length — after escaping, where a
+# control character costs six and `"` or `\` two — and no cut ever splits an
+# escape or adds a character inside a literal; a cut is stated only by a
+# server label.
+
+HYBRID_QUERY_ECHO_MAX = 64
+HYBRID_CUT_MIN = 40
+HYBRID_CUT_KEEP_WHOLE = 45
+HYBRID_CHUNK_PREVIEW_CHARS = 200
+HYBRID_KEYWORD_ONLY_FOOTER = (
+    "Keyword arm only: the semantic arm was unavailable; see keyword_search."
+)
+#: The fixed bounds the floor arithmetic (D7) rests on, pinned by the tests.
+HYBRID_HEADER_MAX = 405
+HYBRID_ROW_STRUCTURE_MAX = 345
+HYBRID_FOOTER_MAX = 75
+_HYBRID_SEP = " — "
+
+
+def _hybrid_cap_footer(omitted: int) -> str:
+    noun = "result" if omitted == 1 else "results"
+    return f"Response cap reached: {omitted} more {noun} omitted; narrow the query."
+
+
+def _rendered_len(value: str) -> int:
+    """The rendered content length of `value` as a literal (quotes excluded)."""
+    return len(change_feed.quote(value)) - 2
+
+
+def _rendered_prefix(value: str, *, at_most: int | None = None,
+                     at_least: int | None = None) -> str:
+    """A prefix of whole characters of `value`, measured on rendered length:
+    the longest one whose rendered content is ≤ `at_most`, or the shortest
+    whose rendered content is ≥ `at_least`. Never splits an escape, because
+    it never splits a character."""
+    total = 0
+    for i, ch in enumerate(value):
+        width = _rendered_len(ch)
+        if at_most is not None and total + width > at_most:
+            return value[:i]
+        total += width
+        if at_least is not None and total >= at_least:
+            return value[: i + 1]
+    return value
+
+
+def _hybrid_query_echo(query: str) -> tuple[str, bool]:
+    echo = _rendered_prefix(query, at_most=HYBRID_QUERY_ECHO_MAX)
+    return change_feed.quote(echo), len(echo) < len(query)
+
+
+def _hybrid_cut(value: str, *, floor: int = HYBRID_CUT_MIN,
+                keep_whole: int = HYBRID_CUT_KEEP_WHOLE) -> tuple[str, bool]:
+    """The D7 title/path cut: unchanged when its rendered content is ≤ 45,
+    otherwise the shortest whole-character prefix rendering to ≥ 40. A
+    `hybrid_search(rerank=true)` page cuts to 20–25 instead (#367, D9)."""
+    if _rendered_len(value) <= keep_whole:
+        return value, False
+    return _rendered_prefix(value, at_least=floor), True
+
+
+def _hybrid_arms_token(result) -> str:
+    if result.arms == hybrid_service.ARMS_BOTH:
+        return "arms: both"
+    return f"arms: keyword-only (semantic unavailable: {result.semantic_unavailable})"
+
+
+def _hybrid_preview(r) -> tuple[str, str]:
+    """`(preview_kind, preview)`: the arm with the smaller rank supplies it;
+    on equal ranks the keyword highlight when there is one, otherwise the
+    chunk; the other arm's when the chosen one has none (D6). A stale row's
+    chunk is never shown — the semantic arm's preview is then the notice.
+
+    #402 (D4): a reranked row whose winning document is a semantic chunk
+    shows that chunk, whatever the arm ranks."""
+    if getattr(r, "rerank_chunk_winner", False) and r.chunk is not None:
+        chunk = _preview_line(r.chunk, HYBRID_CHUNK_PREVIEW_CHARS)
+        return ("chunk", chunk) if chunk else ("none", "")
+    kw = None
+    if r.snippet:
+        kw = ("snippet", r.snippet)
+    elif r.head:
+        kw = ("head", r.head)
+    sem = None
+    if r.semantic_rank is not None:
+        if r.stale or r.chunk is None:
+            sem = ("stale_notice", _STALE_PREVIEW_NOTICE)
+        else:
+            # One line from the uncut chunk, as the other vector tools
+            # (#355, D6); the literal then escapes it again.
+            sem = ("chunk", _preview_line(r.chunk, HYBRID_CHUNK_PREVIEW_CHARS))
+    kr, sr = r.keyword_rank, r.semantic_rank
+    if kr is not None and (sr is None or kr < sr):
+        order = [kw, sem]
+    elif sr is not None and (kr is None or sr < kr):
+        order = [sem, kw]
+    else:
+        order = [kw if kw and kw[0] == "snippet" else None, sem, kw]
+    for choice in order:
+        if choice:
+            return choice
+    return ("none", "")
+
+
+def _hybrid_server_fields(r, k: int, *, omit_explain: bool = False) -> list[str]:
+    fields = [f"score: {r.score:.4g}"]
+    if r.semantic_rank is not None:
+        fields.append(f"semantic_rank: {r.semantic_rank} (similarity {r.similarity:.3f})")
+    else:
+        fields.append("semantic_rank: -")
+    if r.keyword_rank is not None:
+        detail = f"match: {r.match}"
+        if r.matched_in:
+            detail += f", matched_in: {','.join(r.matched_in)}"
+        fields.append(f"keyword_rank: {r.keyword_rank} ({detail})")
+    else:
+        fields.append("keyword_rank: -")
+    terms = [f"1/({k}+{rank})" for rank in (r.semantic_rank, r.keyword_rank)
+             if rank is not None]
+    if omit_explain:
+        # The last rung of the first-row ladder (#389, D5): the terms follow
+        # from the row's ranks and the header's `rrf_k`, so nothing is lost.
+        fields.append("explain omitted")
+    elif len(terms) == 2:
+        fields.append(f"explain: {terms[0]} + {terms[1]}")
+    elif r.semantic_rank is not None:
+        fields.append(f"explain: {terms[0]}, semantic only")
+    else:
+        fields.append(f"explain: {terms[0]}, keyword only")
+    if r.stale:
+        fields.append("stale: true")
+    if r.embedding_truncated:
+        fields.append("embedding_truncated: true")
+    return fields
+
+
+def _hybrid_locator(r) -> list[str]:
+    """The semantic arm's section locator as one server field (#355): the
+    path is one JSON literal, the `(#N)` after it the server's. Full rows
+    only — an abbreviated row drops it and says `section omitted`."""
+    loc = _section_locator(r.section)
+    return [loc[len(" · "):]] if loc else []
+
+
+def _object_row_line(*, title: str, path: str, tags: list[str],
+                     preview: tuple[str, str], fields: list[str]) -> str:
+    """One row: the fixed-key quoted object, `preview` last, then the
+    server-authored fields after the separator (#354 D6; reused by
+    `semantic_search(rerank=true)`, #367 D9)."""
+    q = change_feed.quote
+    obj = (
+        "{"
+        f'"title":{q(title)},"path":{q(path)},'
+        f'"tags":[{",".join(q(t) for t in tags)}],'
+        f'"preview_kind":{q(preview[0])},"preview":{q(preview[1])}'
+        "}"
+    )
+    return "- " + obj + _HYBRID_SEP + _HYBRID_SEP.join(fields)
+
+
+def _hybrid_row_line(r, k: int, *, title: str, path: str, tags: list[str],
+                     preview: tuple[str, str], labels: list[str],
+                     extra: tuple[str, ...] = (), omit_explain: bool = False) -> str:
+    return _object_row_line(
+        title=title, path=path, tags=tags, preview=preview,
+        fields=[*_hybrid_server_fields(r, k, omit_explain=omit_explain), *extra, *labels],
+    )
+
+
+def _hybrid_full_row(r, k: int, extra: tuple[str, ...] = ()) -> str:
+    return _hybrid_row_line(
+        r, k, title=r.title or "", path=r.path, tags=list(r.tags or []),
+        preview=_hybrid_preview(r), labels=_hybrid_locator(r), extra=extra,
+    )
+
+
+def _hybrid_abbreviated_row(r, k: int, room: int, *, extra: tuple[str, ...] = (),
+                            cut=_hybrid_cut) -> str:
+    """The first row when it does not fit (D7): drop the tags, drop the
+    preview, cut the title, cut the path, then the empty omitted forms —
+    stopping as soon as it fits. Every step is labelled after the separator,
+    and the row ends `abbreviated`."""
+    return _abbreviated_row(
+        lambda **kw: _hybrid_row_line(r, k, extra=extra, **kw),
+        title=r.title or "", path=r.path, tags=list(r.tags or []),
+        preview=_hybrid_preview(r), room=room, cut=cut,
+        labels=["section omitted"] if _hybrid_locator(r) else [],
+        explain_rung=True,
+    )
+
+
+def _abbreviated_row(line_for, *, title: str, path: str, tags: list[str],
+                     preview: tuple[str, str], room: int, cut,
+                     labels: list[str] | None = None,
+                     explain_rung: bool = False) -> str:
+    """The abbreviation ladder shared by `hybrid_search` and
+    `semantic_search(rerank=true)`; `line_for(title=, path=, tags=, preview=,
+    labels=)` renders one candidate line. `labels` are the ones the row
+    starts with (`section omitted` when a locator is dropped, #355).
+    `explain_rung` (hybrid only, #389 D5) appends a last step after the
+    omitted forms: `line_for(..., omit_explain=True)` replaces the row's
+    `explain` field by the label `explain omitted`."""
+    labels = list(labels or [])
+    omit_explain = False
+
+    def line() -> str:
+        kw = {"omit_explain": True} if omit_explain else {}
+        return line_for(title=title, path=path, tags=tags,
+                        preview=preview, labels=[*labels, "abbreviated"], **kw)
+
+    steps = []
+    if tags:
+        steps.append("tags")
+    if preview != ("none", ""):
+        steps.append("preview")
+    steps += ["title_cut", "path_cut", "title_omit", "path_omit"]
+    if explain_rung:
+        steps.append("explain_omit")
+    for step in steps:
+        if step == "tags":
+            tags = []
+            labels.append("tags omitted")
+        elif step == "preview":
+            preview = ("none", "")
+            labels.append("preview omitted")
+        elif step == "title_cut":
+            title, was_cut = cut(title)
+            if not was_cut:
+                continue
+            labels.append("title_cut")
+        elif step == "path_cut":
+            path, was_cut = cut(path)
+            if not was_cut:
+                continue
+            labels.append("path_cut")
+        elif step == "title_omit":
+            title = ""
+            if "title_cut" not in labels:
+                labels.append("title_cut")
+            labels.append("title omitted")
+        elif step == "path_omit":
+            path = ""
+            if "path_cut" not in labels:
+                labels.append("path_cut")
+            labels.append("path omitted")
+        elif step == "explain_omit":
+            omit_explain = True
+        if len(line()) <= room:
+            break
+    return line()
+
+
+def hybrid_confidence(result) -> "search_confidence.Confidence":
+    """The `confidence` value of a hybrid page (#389, D1): the shared rule
+    over `keyword_all` and the semantic arm's best similarity, at the
+    configured threshold. The same value for `rerank` true and false — both
+    inputs are fixed before rerank."""
+    return search_confidence.confidence(
+        result.keyword_all, getattr(result, "top_similarity", None),
+        settings.search_low_confidence_similarity,
+    )
+
+
+def _hybrid_provenance_tokens(query_cut: bool, result, rows,
+                              rerank_token: str | None = None,
+                              confidence: str | None = None) -> list[str]:
+    """The provenance tokens every hybrid response carries, the zero-result
+    line included (each stated even when zero): `query_cut` when cut, `arms`,
+    the rerank token on a rerank=true call, `confidence` (#389), `rrf_k`,
+    `arm_depth`, the per-arm counts, stale/truncated, `without excerpt`,
+    `shown`, and the snippet-cap token."""
+    keyword_rows = [r for r in rows if r.keyword_rank is not None]
+    parts = ["query_cut"] if query_cut else []
+    parts.append(_hybrid_arms_token(result))
+    if rerank_token is not None:
+        # #367 (D9): after `arms:`, on every return path of a rerank=true call.
+        parts.append(rerank_token)
+    # #389 (D3): after `arms:` and the rerank token, on every page. Base
+    # budget, like `arm_depth`: no compaction absorbs it (L14).
+    parts.append(search_confidence.token(confidence or hybrid_confidence(result)))
+    parts += [
+        f"rrf_k: {result.rrf_k}",
+        f"arm_depth: keyword {result.keyword_rows}/{hybrid_service.HYBRID_ARM_DEPTH}, "
+        f"semantic {result.semantic_chunks}/{hybrid_service.HYBRID_ARM_DEPTH} chunks",
+        f"semantic: {result.semantic_rows} notes, keyword: {result.keyword_rows} notes "
+        f"(all {result.keyword_all}, any {result.keyword_any}), in both: {result.overlap}",
+        f"stale: {sum(1 for r in rows if r.stale)}, "
+        f"truncated: {sum(1 for r in rows if r.embedding_truncated)}",
+        f"without excerpt: {sum(1 for r in keyword_rows if r.no_excerpt)}",
+        f"shown: {len(rows)}",
+    ]
+    if result.snippet_cap == 0:
+        parts.append("snippets: off")
+    elif len(keyword_rows) > result.snippet_cap:
+        parts.append(f"snippets: first {result.snippet_cap}")
+    return parts
+
+
+def _hybrid_header(q_lit: str, query_cut: bool, result, rows, found: int,
+                   rerank_token: str | None = None, confidence: str | None = None) -> str:
+    return _HYBRID_SEP.join([
+        f"Found {found} hybrid results for {q_lit}",
+        *_hybrid_provenance_tokens(query_cut, result, rows, rerank_token, confidence),
+    ]) + ":"
+
+
+def _with_conditional_hint(render, hint: str | None):
+    """D4 (#389): `render(hint)` returns `(text, row_lines, paths)`. The page
+    is rendered without the hint; when there is one, again with it reserved,
+    and the hint is kept only when that rendering shows the same paths in
+    the same order with byte-identical row lines. Otherwise it is withdrawn
+    **before** the abbreviation ladder or any row drop could change a row:
+    the hint never costs a row."""
+    text, row_lines, paths = render(None)
+    if hint is None:
+        return text, paths
+    hinted, hinted_lines, hinted_paths = render(hint)
+    if hinted_paths == paths and hinted_lines == row_lines:
+        return hinted, hinted_paths
+    return text, paths
+
+
+def render_hybrid_results(query: str, result, *, budget: int | None = None,
+                          rerank: "rerank_service.RerankOutcome | None" = None,
+                          rerank_scores: dict[str, float] | None = None,
+                          ) -> tuple[str, list[str]]:
+    """The `hybrid_search` text form and the paths it rendered, in order.
+
+    Bounded by `budget` (default `MAX_READ_RESPONSE_CHARS`) on rendered
+    length: the header and both footers are reserved, rows are appended in
+    fused order while each fits, the first that does not ends the page, and
+    later rows are dropped whole. A first row that does not fit is abbreviated
+    instead, so the page always makes progress. On a `confidence: low` page
+    the hint line is kept only when it costs no row (#389, D4).
+    """
+    confidence = hybrid_confidence(result)
+    hint = (search_confidence.HYBRID_LOW_CONFIDENCE_HINT
+            if confidence == "low" else None)
+    return _with_conditional_hint(
+        lambda h: _render_hybrid_page(query, result, budget=budget, rerank=rerank,
+                                      rerank_scores=rerank_scores,
+                                      confidence=confidence, hint=h),
+        hint,
+    )
+
+
+def _render_hybrid_page(query: str, result, *, budget: int | None,
+                        rerank, rerank_scores, confidence: str,
+                        hint: str | None) -> tuple[str, list[str], list[str]]:
+    """One rendering of the hybrid page, with `hint` reserved and placed
+    after the header and the transition line when given. Returns the text,
+    the row lines and the paths."""
+    limit_chars = settings.max_read_response_chars if budget is None else budget
+    q_lit, query_cut = _hybrid_query_echo(query)
+    keyword_only = result.arms != hybrid_service.ARMS_BOTH
+    # #367 (D9): a rerank=true page carries the token after `arms:`, the
+    # rerank_score after hybrid's server fields, the 20–25 cut floor and the
+    # `more: true` cap footer. `rerank is None` is today's page, unchanged.
+    token = rerank.token if rerank is not None else None
+    cut = _hybrid_rerank_cut if rerank is not None else _hybrid_cut
+    cap_footer = _rerank_cap_footer if rerank is not None else _hybrid_cap_footer
+
+    def extra(r) -> tuple[str, ...]:
+        if rerank_scores is None:
+            return ()
+        return (_rerank_score_field(rerank_scores[r.path]),)
+
+    # The mixed-generation warning, exactly as the other vector tools give it
+    # (#355, D4): directly after the header, only when the semantic arm ran.
+    transition = transition_line(getattr(result, "rechunk_pending", 0) or 0)
+    if not result.rows:
+        # The same provenance tokens as a non-empty header, all at zero where
+        # nothing was found: an absent token is not evidence of absence.
+        line = _HYBRID_SEP.join([
+            f"No hybrid results for {q_lit}",
+            *_hybrid_provenance_tokens(query_cut, result, [], token, confidence),
+        ])
+        if transition:
+            line += "\n" + transition
+        if hint:
+            # After the zero-result line and the transition line, before the
+            # keyword-only footer (#389, D4).
+            line += "\n" + hint
+        if keyword_only:
+            line += "\n" + HYBRID_KEYWORD_ONLY_FOOTER
+        return line, [], []
+
+    page = result.rows
+    k = result.rrf_k
+    # Counts over the whole page bound the counts over any prefix of it, so
+    # this header is never shorter than the one finally rendered.
+    reserved = len(_hybrid_header(q_lit, query_cut, result, page, len(page), token,
+                                  confidence))
+    if keyword_only:
+        reserved += 1 + len(HYBRID_KEYWORD_ONLY_FOOTER)
+    if transition:
+        reserved += 1 + len(transition)
+    if hint:
+        reserved += 1 + len(hint)
+    reserved += 1 + HYBRID_FOOTER_MAX
+    room = limit_chars - reserved
+    lines: list[str] = []
+    for r in page:
+        line = _hybrid_full_row(r, k, extra(r))
+        if 1 + len(line) > room:
+            break
+        lines.append(line)
+        room -= 1 + len(line)
+    if not lines:
+        lines.append(_hybrid_abbreviated_row(page[0], k, room - 1, extra=extra(page[0]),
+                                             cut=cut))
+    shown = page[: len(lines)]
+
+    out = [_hybrid_header(q_lit, query_cut, result, shown, len(page), token, confidence),
+           *([transition] if transition else []), *([hint] if hint else []), *lines]
+    if keyword_only:
+        out.append(HYBRID_KEYWORD_ONLY_FOOTER)
+    omitted = len(page) - len(shown)
+    if omitted:
+        out.append(cap_footer(omitted))
+    return "\n".join(out), lines, [r.path for r in shown]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# rerank=true rendering (#367, D9)
+# ══════════════════════════════════════════════════════════════════════════
+#
+# Both tools' `rerank=true` responses — reranked and every fallback alike —
+# use the quoted-object row encoding above. `rerank=false` keeps each tool's
+# own rendering byte for byte. The only rerank-derived text is the header
+# token (a closed code or a count) and `rerank_score`, server-formatted from
+# a validated finite score, always after the `"} — ` separator.
+
+#: The `hybrid_search(rerank=true)` title/path cut floor (D9): 20–25
+#: rendered characters, so the floor sum with the rerank token and
+#: `rerank_score` still fits 1,000.
+HYBRID_RERANK_CUT_MIN = 20
+HYBRID_RERANK_CUT_KEEP_WHOLE = 25
+#: Pinned by the tests (D9): the semantic rerank=true header and the
+#: abbreviated row's structure at their worst case.
+SEMANTIC_RERANK_HEADER_MAX = 199
+SEMANTIC_RERANK_ROW_STRUCTURE_MAX = 235
+#: The hybrid rerank=true header and structure worst cases (D9).
+HYBRID_RERANK_HEADER_MAX = 444
+HYBRID_RERANK_ROW_STRUCTURE_MAX = 367
+
+
+def _hybrid_rerank_cut(value: str) -> tuple[str, bool]:
+    return _hybrid_cut(value, floor=HYBRID_RERANK_CUT_MIN,
+                       keep_whole=HYBRID_RERANK_CUT_KEEP_WHOLE)
+
+
+def _rerank_cap_footer(omitted: int) -> str:
+    """The rerank=true cap footer: the omitted count and `more: true`, with
+    the remedy — neither tool has a cursor (D9, L14). ≤ 75 characters."""
+    return f"Response cap: {omitted} omitted — more: true; narrow with limit= or folder=."
+
+
+def _rerank_score_field(score: float) -> str:
+    return f"rerank_score: {score:.4g}"
+
+
+def _semantic_rerank_preview(r: dict) -> tuple[str, str]:
+    """`chunk` (one line of the uncut stored chunk, at most 200 characters,
+    by `_preview_line` as on the `rerank=false` page, #355 D6), the stale
+    notice (a stale row's chunk is withheld by the service), or `none`."""
+    if r["chunk"] is None:
+        return ("stale_notice", _STALE_PREVIEW_NOTICE)
+    chunk = _preview_line(r["chunk"], HYBRID_CHUNK_PREVIEW_CHARS)
+    return ("chunk", chunk) if chunk else ("none", "")
+
+
+def _semantic_locator(r: dict) -> list[str]:
+    """The row's section locator as one server field after the markers, as on
+    `hybrid_search` (#355); an abbreviated row drops it with `section
+    omitted`."""
+    loc = _section_locator(r.get("section"))
+    return [loc[len(" · "):]] if loc else []
+
+
+def _semantic_rerank_fields(r: dict, score: float | None) -> list[str]:
+    fields = [f"similarity: {r['similarity']:.3f}"]
+    if score is not None:
+        fields.append(_rerank_score_field(score))
+    if r["stale"]:
+        fields.append("stale: true")
+    if r["embedding_truncated"]:
+        fields.append("embedding_truncated: true")
+    return fields
+
+
+def _semantic_rerank_line(r: dict, score: float | None, *, title: str, path: str,
+                          tags: list[str], preview: tuple[str, str],
+                          labels: list[str]) -> str:
+    return _object_row_line(title=title, path=path, tags=tags, preview=preview,
+                            fields=[*_semantic_rerank_fields(r, score), *labels])
+
+
+def _semantic_rerank_header(q_lit: str, query_cut: bool, rows: list[dict], found: int,
+                            token: str, confidence: str = "ok") -> str:
+    return _HYBRID_SEP.join([
+        f"Found {found} semantic matches for {q_lit}",
+        *(["query_cut"] if query_cut else []),
+        f"{sum(1 for r in rows if r['stale'])} stale, "
+        f"{sum(1 for r in rows if r['embedding_truncated'])} truncated",
+        # #389 (D3): after the counts, before the rerank token.
+        search_confidence.token(confidence),
+        token,
+        f"shown: {len(rows)}",
+    ]) + ":"
+
+
+def render_semantic_rerank_results(
+    query: str, rows: list[dict], outcome, *, scores: list[float] | None = None,
+    budget: int | None = None, pending: int = 0, confidence: str = "ok",
+) -> tuple[str, list[str]]:
+    """`semantic_search(rerank=true)`: the page `rows` (already in final
+    order and truncated to `limit`) in the quoted-object encoding, bounded by
+    `budget` (default `MAX_READ_RESPONSE_CHARS`) on rendered length under
+    hybrid's rules. `scores[i]` is row `i`'s rerank score, only when the page
+    was reranked. `confidence` is computed by the caller from the candidate
+    list before rerank (#389, D1); on `low` the semantic hint is kept only
+    when it costs no row (D4). Returns the text and the paths rendered, in
+    order."""
+    hint = (search_confidence.SEMANTIC_LOW_CONFIDENCE_HINT
+            if confidence == "low" else None)
+    return _with_conditional_hint(
+        lambda h: _render_semantic_rerank_page(query, rows, outcome, scores=scores,
+                                               budget=budget, pending=pending,
+                                               confidence=confidence, hint=h),
+        hint,
+    )
+
+
+def _render_semantic_rerank_page(
+    query: str, rows: list[dict], outcome, *, scores: list[float] | None,
+    budget: int | None, pending: int, confidence: str, hint: str | None,
+) -> tuple[str, list[str], list[str]]:
+    limit_chars = settings.max_read_response_chars if budget is None else budget
+    q_lit, query_cut = _hybrid_query_echo(query)
+    token = outcome.token
+    # The `index_transition:` line directly after the header, as on the
+    # `rerank=false` page (#355, D4), reserved in the budget; the hint
+    # (#389) after it.
+    transition = transition_line(pending)
+    if not rows:
+        zero = _HYBRID_SEP.join([
+            f"No semantic results for {q_lit} (embeddings may still be building)",
+            *(["query_cut"] if query_cut else []),
+            "0 stale, 0 truncated",
+            search_confidence.token(confidence),
+            token,
+            "shown: 0",
+        ])
+        return (zero + ("\n" + transition if transition else "")
+                + ("\n" + hint if hint else "")), [], []
+
+    def score_of(i: int) -> float | None:
+        return scores[i] if scores is not None else None
+
+    reserved = len(_semantic_rerank_header(q_lit, query_cut, rows, len(rows), token,
+                                           confidence))
+    if transition:
+        reserved += 1 + len(transition)
+    if hint:
+        reserved += 1 + len(hint)
+    reserved += 1 + HYBRID_FOOTER_MAX
+    room = limit_chars - reserved
+    lines: list[str] = []
+    for i, r in enumerate(rows):
+        line = _semantic_rerank_line(
+            r, score_of(i), title=r["title"] or "", path=r["path"],
+            tags=list(r.get("tags") or []), preview=_semantic_rerank_preview(r),
+            labels=_semantic_locator(r),
+        )
+        if 1 + len(line) > room:
+            break
+        lines.append(line)
+        room -= 1 + len(line)
+    if not lines:
+        first = rows[0]
+        lines.append(_abbreviated_row(
+            lambda **kw: _semantic_rerank_line(first, score_of(0), **kw),
+            title=first["title"] or "", path=first["path"],
+            tags=list(first.get("tags") or []), preview=_semantic_rerank_preview(first),
+            room=room - 1, cut=_hybrid_cut,
+            labels=["section omitted"] if _semantic_locator(first) else [],
+        ))
+    shown = rows[: len(lines)]
+    out = [_semantic_rerank_header(q_lit, query_cut, shown, len(rows), token, confidence),
+           *([transition] if transition else []), *([hint] if hint else []), *lines]
+    omitted = len(rows) - len(shown)
+    if omitted:
+        out.append(_rerank_cap_footer(omitted))
+    return "\n".join(out), lines, [r["path"] for r in shown]
+
+
+@_tracked(
+    "hybrid_search",
+    ["query", "limit", "folder", "tags", "frontmatter", "rerank"],
+    arg_char_caps={"query": MAX_SEARCH_QUERY_CHARS},
+)
+async def hybrid_search_impl(
+    query: str,
+    limit: int = 10,
+    folder: str | None = None,
+    tags: list[str] | None = None,
+    frontmatter: dict | None = None,
+    rerank: bool = False,
+) -> str:
+    """Reciprocal rank fusion of the keyword and semantic arms (#354).
+
+    An embedding failure is not a refusal: the service returns the keyword
+    arm alone, marked `arms: keyword-only (semantic unavailable: <code>)` on
+    every return path and in the usage row, which carries no error marker
+    (D4). `result_count` / `result_paths` are the rows actually rendered.
+    """
+    limit = _clamp_limit(limit, hybrid_service.HYBRID_MAX_LIMIT)
+    uid = current_user_id.get()
+    if rerank:
+        return await _hybrid_search_reranked(query, limit, folder, tags, frontmatter, uid)
+    async with async_session() as session:
+        result = await hybrid_service.hybrid_search(
+            session,
+            query,
+            limit=limit,
+            folder=folder,
+            tags=tags,
+            frontmatter=frontmatter,
+            user_id=uid,
+        )
+    _record_confidence(hybrid_confidence(result), result.top_similarity)
+    rendered, paths = render_hybrid_results(query, result)
+    timing.record_results(paths)
+    return rendered
+
+
+async def _hybrid_search_reranked(query, limit, folder, tags, frontmatter, uid) -> str:
+    """`hybrid_search(rerank=true)` (#367, D6, D9): the first 50 fused rows
+    and their candidate text in the hybrid snapshot; the session is **closed**
+    before the rerank exchange, so no pooled connection is held during it."""
+    async with async_session() as session:
+        result = await hybrid_service.hybrid_search(
+            session,
+            query,
+            limit=limit,
+            folder=folder,
+            tags=tags,
+            frontmatter=frontmatter,
+            user_id=uid,
+            rerank_candidates=True,
+        )
+    candidates = result.rows
+    _record_confidence(hybrid_confidence(result), result.top_similarity)
+    # #402 (D1/D2/D7): the partition — (a) fresh semantic, known stamp: its
+    # fetched chunks; (b) fresh semantic, NULL/unknown stamp: the title;
+    # (c) stale or keyword-only: title + excerpt (`rerank_text` from
+    # `_fill_excerpts`). Every candidate's primary first.
+    groups = rerank_service.hybrid_document_groups(candidates)
+    outcome = await rerank_service.rerank_groups(query, [[d.text for d in g] for g in groups])
+    if outcome.reranked:
+        for r, g, b in zip(candidates, groups, outcome.best):
+            doc = g[b]
+            if doc.chunk is not None:
+                # D4: any chunk winner, the primary included — its preview
+                # (over the keyword snippet) and its locator, or none.
+                r.chunk = doc.chunk["chunk_text"]
+                r.section = doc.chunk["section"]
+                r.rerank_chunk_winner = True
+    result.rows = [candidates[i] for i in outcome.order][:limit]
+    scores = (
+        {candidates[i].path: outcome.scores[i] for i in range(len(candidates))}
+        if outcome.reranked else None
+    )
+    rendered, paths = render_hybrid_results(query, result, rerank=outcome,
+                                            rerank_scores=scores)
+    _record_rerank(outcome)
+    timing.record_results(paths)
+    return rendered
 
 
 @_tracked("get_vault_guide", [])
@@ -2608,6 +3981,7 @@ def _precondition_error(
     no_incumbent: bool = False,
     over_cap: bool = False,
     enforceable: bool = True,
+    hash_argument: str = "expected_hash",
 ) -> str | None:
     """The rest of the ladder. `None` means "the write may proceed".
 
@@ -2630,6 +4004,7 @@ def _precondition_error(
             comparison is possible.
         enforceable: whether `WRITE_PRECONDITION_REQUIRED` applies to this
             call at all.
+        hash_argument: name of the parameter that binds this file's bytes.
     """
     syntax = _precondition_syntax_error(tool, expected_hash, path=path)
     if syntax is not None:
@@ -2692,10 +4067,9 @@ def _precondition_error(
             return None
         return _precondition_refusal(
             f"{tool}: this deployment requires every write to name the bytes "
-            "it is replacing (WRITE_PRECONDITION_REQUIRED). Resend with "
-            f"expected_hash. Nothing was written. {path} currently hashes to "
-            f"{current_hash}, which you may send as expected_hash if nothing "
-            "changes in between.",
+            "it is replacing (WRITE_PRECONDITION_REQUIRED). Nothing was written. "
+            f"Read {path} and supply its whole-file content_hash as {hash_argument}. "
+            f"Its current hash is {current_hash}.",
             refusals.PRECONDITION_REQUIRED,
             path=path,
             current_hash=current_hash,
@@ -2704,12 +4078,21 @@ def _precondition_error(
     if expected_hash == current_hash:
         return None
 
+    if required:
+        return _precondition_refusal(
+            f"{tool}: {path} changed since the read that supplied {hash_argument}. "
+            f"Nothing was written. Its current content_hash is {current_hash}. "
+            "Stop and report the conflict. Do not retry automatically.",
+            refusals.STALE_PRECONDITION,
+            path=path,
+            current_hash=current_hash,
+        )
     return _precondition_refusal(
         f"{tool}: {path} has changed since the hash you supplied was taken, so "
         "this write was refused rather than applied to bytes you have not "
         f"seen. Nothing was written. Its current content_hash is {current_hash}"
         " — re-read the file, recompute the write from its current bytes, and "
-        "resend; the hash named here may be sent as expected_hash if nothing "
+        f"resend; the hash named here may be sent as {hash_argument} if nothing "
         f"else changes in between. {_PRECONDITION_READ_HINT}",
         refusals.STALE_PRECONDITION,
         path=path,
@@ -2729,7 +4112,7 @@ def _concurrent_write_refusal(
     **code** rather than by prose shape: `stale_precondition` means "the file
     moved before you called, and here is the new hash"; `concurrent_write`
     means "the file moved during my call, so no hash from before it can be
-    valid — re-read and retry".
+    valid". In required mode the caller should report either conflict.
 
     `nothing_written` is a parameter because a post-rename failure is a
     *partial success*: `move_note`'s rename has committed, and a caller told
@@ -3122,13 +4505,47 @@ def _is_in_call_conflict(exc: BaseException) -> bool:
     """Is `exc` the publish-time comparison refusing, rather than an I/O error?
 
     The two are told apart because they mean different things to an agent:
-    a conflict says "re-read and retry", an `OSError` says "this write did not
-    happen for a reason retrying will not fix". `_atomic_write_at` raises the
+    a conflict invalidates the client's read. An `OSError` may leave the
+    outcome uncertain. `_atomic_write_at` raises the
     conflict as a `RuntimeError` carrying `File changed while editing: <name>`.
     """
     return isinstance(exc, RuntimeError) and str(exc).startswith(
         _IN_CALL_CONFLICT_PREFIX
     )
+
+
+#: #392: the one line `create_note` and a fully successful `move_note` append
+#: when the note they published has a sync-conflict name the index excludes.
+#: Exact text pinned by the index-integrity spec delta.
+CONFLICT_EXCLUSION_NOTICE = (
+    "note: this name matches the sync-conflict exclusion "
+    "(INDEX_EXCLUDE_CONFLICT_FILES); the note is stored but not indexed, so "
+    "searches and listings will not return it once the next index pass has "
+    "run. Read it by exact path."
+)
+
+#: #392 r1: the line a fully successful `move_note(rewrite_links=True)`
+#: appends when its SOURCE has an excluded sync-conflict name. Exact text
+#: pinned by the index-integrity spec delta.
+CONFLICT_REWRITE_NOTICE = (
+    "note: the source name matches the sync-conflict exclusion "
+    "(INDEX_EXCLUDE_CONFLICT_FILES), so it may no longer be in the index "
+    "and links to its old name may not have been found or rewritten; search "
+    "for the old name and fix any by hand."
+)
+
+
+def _with_conflict_notice(message: str, rel: str) -> str:
+    """`message`, plus the exclusion notice line when it applies (#392).
+
+    Byte-identical to `message` while `INDEX_EXCLUDE_CONFLICT_FILES` is off or
+    the basename of `rel` matches no conflict pattern.
+    """
+    if settings.index_exclude_conflict_files and is_conflict_copy(
+        rel.rsplit("/", 1)[-1]
+    ):
+        return f"{message}\n{CONFLICT_EXCLUSION_NOTICE}"
+    return message
 
 
 def _published_hash_clause(data: bytes) -> str:
@@ -3266,10 +4683,15 @@ async def create_note_impl(
             )
             if err:
                 return err
+            await _record_note_events(
+                uid, [_content_event("created", target.rel, content.encode("utf-8"))]
+            )
             # D9: the bytes this call published, which `_atomic_write_at`
             # encoded exactly this way.
-            return f"Created note: {path}" + _published_hash_clause(
-                content.encode("utf-8")
+            return _with_conflict_notice(
+                f"Created note: {path}"
+                + _published_hash_clause(content.encode("utf-8")),
+                target.rel,
             )
         except FileExistsError:
             # No-clobber `link` refuses a plain file, a directory *and* a
@@ -3278,7 +4700,14 @@ async def create_note_impl(
             return _leaf_state_error(target, path) or (
                 _body_refusal(f"Note already exists: {path}. Use edit_note to modify it.", "already_exists")
             )
-        except (ValueError, vault_fs.VaultFSError) as e:
+        except (ValueError, RuntimeError, vault_fs.VaultFSError) as e:
+            # #447: under VAULT_ALLOW_NAMED_STAGING_FALLBACK the staged copy
+            # has a name, and bytes altered at it before publication are the
+            # in-call conflict — the only way a no-clobber write meets one.
+            if _is_in_call_conflict(e):
+                return _concurrent_write_refusal(str(e), path)
+            if isinstance(e, RuntimeError):
+                raise
             return _body_refusal(str(e), "validation_failed")
         except OSError as e:
             return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
@@ -3668,6 +5097,9 @@ def find_related_stmt(source_id: int, avg_embedding: list[float], user_id: int |
         select(
             NoteEmbedding.note_id,
             NoteEmbedding.chunk_text,
+            # The locator (#355, D6). Never `embed_prefix`, never the vector.
+            NoteEmbedding.heading_path,
+            NoteEmbedding.section_ordinal,
             NoteMetadata.file_path,
             NoteMetadata.title,
             NoteMetadata.tags,
@@ -3713,6 +5145,11 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
     timing.record_source_path(path)
 
     async with async_session() as session:
+        # One `REPEATABLE READ, READ ONLY` snapshot for the source read, the
+        # vector query and the transition count (#355, D4). First statement.
+        await session.execute(
+            text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        )
         # `db_ms` covers every database phase of this tool, the source-chunk
         # fetch included — it is accumulated, so the early returns below still
         # report the work they actually did.
@@ -3730,6 +5167,14 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
             # page excludes the row on the marker, not on a missing key.
             timing.record_results(())
             return _body_refusal(f"Note not found: {path}", "related_source_not_found")
+
+        if embedding_excluded(path):
+            timing.add_ms("db_ms", time.monotonic() - db_start)
+            timing.record_results(())
+            return _body_refusal(
+                "The source path is excluded from semantic search. Keyword search is available.",
+                "related_source_not_embedded",
+            )
 
         # `IS DISTINCT FROM`, so a NULL `embedded_content_hash` is stale rather
         # than NULL-propagating into "fresh" — Python's `!=` against `None` is
@@ -3787,6 +5232,7 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
             await session.execute(text("SET LOCAL enable_indexscan = off"))
             rows = (await session.execute(stmt)).all()
             exact_fallback = True
+        rows, exact_fallback = await eligible_vector_rows(session, stmt, rows, exact_fallback)
         timing.record("exact_fallback", exact_fallback)
         timing.add_ms("db_ms", time.monotonic() - vector_start)
 
@@ -3796,6 +5242,8 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
         # dedupe, so the nearest chunk per note and the presented order are
         # both full precision.
         rows = sorted(rows, key=lambda r: r.distance)
+        # The owner-scoped transition count, in the vector query's snapshot.
+        pending = await rechunk_pending_count(session, uid)
 
     if not rows:
         # A **true** zero-result: the source exists, it is embedded, the exact
@@ -3809,10 +5257,10 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
         # the vector searched with describes content the note no longer has.
         # A first draft put this line only above a non-empty list, which loses
         # it exactly where it explains the most.
-        empty = [f"No related notes for `{path}`"]
+        empty = [f"No related notes for `{_header_scalar(path)}`"]
         if source_stale:
             empty.append(_stale_source_line(path))
-        return "\n".join(empty)
+        return "\n".join(_with_transition(empty, pending))
 
     # Dedupe by note_id, keeping the nearest chunk — ranked by the
     # full-precision cosine distance the database selected (#283: the scan
@@ -3840,6 +5288,8 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
                 # remedy depends on which tool the caller happened to reach
                 # for.
                 "chunk": None if stale else r.chunk_text,
+                # Withheld on a stale row, absent on a pre-034 one (D6).
+                "section": section_of(r, stale),
                 "stale": stale,
                 # From the durable column, never inferred from the number of
                 # chunk rows: a capped note holds exactly the cap.
@@ -3853,7 +5303,7 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
     stale_count = sum(1 for r in ranked if r["stale"])
     truncated_count = sum(1 for r in ranked if r["embedding_truncated"])
     lines = [
-        f"Top {len(ranked)} related notes for `{path}` — "
+        f"Top {len(ranked)} related notes for `{_header_scalar(path)}` — "
         f"{stale_count} stale, {truncated_count} truncated:\n"
     ]
     if source_stale:
@@ -3864,14 +5314,14 @@ async def find_related_impl(path: str, limit: int = 10) -> str:
             f"- **{r['title']}** (`{r['path']}`){tags_str} — "
             f"sim: {1 - r['distance']:.3f}"
             f"{_degradation_suffix(r['stale'], r['embedding_truncated'])}"
+            f"{_section_locator(r.get('section'))}"
         )
         if r["chunk"] is None:
             lines.append(f"  > {_STALE_PREVIEW_NOTICE}")
         else:
-            snippet = r["chunk"].replace("\n", " ")[:200]
-            lines.append(f"  > {snippet}…")
+            lines.append(f"  > {_preview_line(r['chunk'], 200)}…")
     lines.extend(_degradation_footer(stale_count, truncated_count))
-    return "\n".join(lines)
+    return "\n".join(_with_transition(lines, pending))
 
 
 @_tracked("find_orphans", ["folder", "limit"])
@@ -4302,6 +5752,16 @@ async def edit_note_impl(
             return _body_refusal(str(e), "validation_failed")
         except OSError as e:
             return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
+        if new_content.encode("utf-8") != existing_bytes:
+            # A rewrite to identical bytes changes nothing the feed reports.
+            await _record_note_events(
+                uid, [_content_event("modified", target.rel, new_content.encode("utf-8"))]
+            )
+            # #432: after the event, best effort and silent.
+            await _refresh_after_write(
+                uid, target, replaced=existing_bytes,
+                published=new_content.encode("utf-8"),
+            )
         return success_message + _published_hash_clause(
             new_content.encode("utf-8")
         )
@@ -4369,6 +5829,10 @@ class MoveRewriteCapExceeded(Exception):
             f"{source_path} holds {count} links to rewrite, more than "
             f"MAX_LINKS_PER_NOTE={cap}"
         )
+
+
+class MoveRewriteAmbiguousTarget(Exception):
+    """The indexer would discard part of a proposed link's filename."""
 
 
 class MoveRewriteHrefTooLong(Exception):
@@ -4489,9 +5953,9 @@ def _rewrite_links_in_text(
     """Rewrite any wikilink/embed/markdown-link in `content` whose pre-move
     resolution would have pointed at `from_rel`, so it now refers to `to_rel`.
 
-    Preserves alias (`|...`) and anchor (`#...`) parts. For wikilinks, a bare
-    target stays bare (uses the new stem), while a path-style target is
-    rewritten to the full new path-style form (preserving any trailing `.md`).
+    Preserves alias (`|...`) and anchor (`#...`) parts. A bare wikilink
+    uses the new stem only within one folder with no known namesake. A path-style
+    target keeps its path style and any trailing `.md`.
     Markdown links get a URI-encoded path relative to the linking note.
     Code blocks are skipped.
 
@@ -4503,6 +5967,7 @@ def _rewrite_links_in_text(
         FULL_NOTE,
         MDLINK_HREF_MAX,
         apply_fence_mask,
+        normalize_target,
         resolve_target,
         scan_fences,
         scan_md_links,
@@ -4515,6 +5980,13 @@ def _rewrite_links_in_text(
 
     to_stem = PurePosixPath(to_rel).stem
     to_no_md = to_rel[:-3] if to_rel.endswith(".md") else to_rel
+    # A new sibling may not be indexed yet. Across folders, name the
+    # destination explicitly so the next scan cannot prefer that sibling.
+    output_parent = PurePosixPath(output_source_path or source_path).parent
+    qualify = output_parent != PurePosixPath(to_rel).parent or any(
+        note_id != from_id and path != to_rel
+        for path, note_id in pre_move_index.get("stems", {}).get(to_stem, ())
+    )
 
     # `FULL_NOTE`: `content` is the source note's raw bytes, frontmatter block
     # included, and the rewrite is spliced back into those same bytes.
@@ -4555,6 +6027,14 @@ def _rewrite_links_in_text(
         """
         return content[start:start + len(masked_slice)] == masked_slice
 
+    def _markdown_target(path: str) -> str | None:
+        # Extraction removes one extension. Resolution strips wiki syntax
+        # and a further .md. Reject a lossy match on either side of the move.
+        extracted = path.removesuffix(".md")
+        if normalize_target(extracted) != extracted or extracted.endswith(".md"):
+            return None
+        return extracted
+
     for m in _WIKILINK_REWRITE_RE.finditer(masked):
         target_raw = m.group("target")
         if not _unmasked_target(m.start("target"), target_raw):
@@ -4566,10 +6046,21 @@ def _rewrite_links_in_text(
             continue
         target_no_md = target[:-3] if target.endswith(".md") else target
         is_path_style = "/" in target_no_md or target.endswith(".md")
-        if is_path_style:
+        if is_path_style or qualify:
             new_target = to_no_md + (".md" if target.endswith(".md") else "")
         else:
             new_target = to_stem
+        if (
+            normalize_target(new_target) != new_target
+            # A backtick can pair with another in the note. The inline
+            # code mask would hide part of the target on the next scan.
+            or any(c in new_target for c in "[]`\r\n")
+            or (new_target.endswith(".md") and not target.endswith(".md"))
+        ):
+            raise MoveRewriteAmbiguousTarget(source_path)
+        if qualify and "/" not in to_no_md:
+            # An explicit extension selects the vault-root path first.
+            new_target = to_rel
         embed_prefix = "!" if m.group("embed") else ""
         rest = _kept(m.start("rest"), m.group("rest") or "")
         rewrites.append((m.start(), m.end(), f"{embed_prefix}[[{new_target}{rest}]]"))
@@ -4584,11 +6075,9 @@ def _rewrite_links_in_text(
         decoded = unquote(href)
         if "\x00" in decoded or "\x00" in link.text:
             continue
-        # Resolver treats these as wiki delimiters, not filename characters.
-        # Do not introduce a rewrite to a different note after URL decoding.
-        if "#" in decoded or "|" in decoded:
+        target_for_resolve = _markdown_target(decoded)
+        if target_for_resolve is None:
             continue
-        target_for_resolve = decoded[:-3] if decoded.endswith(".md") else decoded
         if resolve_target(target_for_resolve, source_path, pre_move_index) != from_id:
             continue
         anchor = _kept(link.anchor_start, link.anchor)
@@ -4599,6 +6088,13 @@ def _rewrite_links_in_text(
         output_path = output_source_path or source_path
         source_dir = PurePosixPath(output_path).parent.as_posix()
         relative_target = posixpath.relpath(to_rel, source_dir)
+        # An unprefixed slash path tries the vault root first. Make a
+        # descendant of a nested source explicitly relative so the index
+        # cannot bind a root-level namesake after the move.
+        if source_dir != "." and "/" in relative_target and not relative_target.startswith("../"):
+            relative_target = "./" + relative_target
+        if _markdown_target(relative_target) is None:
+            raise MoveRewriteAmbiguousTarget(source_path)
         # Encode the filesystem path, including literal percent signs, so the
         # Markdown href stays valid and one URL decode names the same note.
         encoded_target = quote(relative_target, safe="/")
@@ -4619,6 +6115,10 @@ def _rewrite_links_in_text(
 
     if not rewrites:
         return content, 0
+    # Discovery requires a lowercase suffix and a path that fits the index.
+    # The canonical path through a folder alias may exceed the input length.
+    if not to_rel.endswith(".md") or len(to_rel) > MAX_PATH_CHARS:
+        raise MoveRewriteAmbiguousTarget(source_path)
     # Bounded per source by the same cap the indexer applies to extraction.
     # Raised, not truncated: a partial rewrite would leave some links pointing
     # at a path the move is about to vacate, reported as a success.
@@ -4674,6 +6174,14 @@ def _rewrite_failure_warning(
             "This is a confirmation outage, not a reassignment: nobody is "
             "known to have changed the assignment. The rewrites were stopped, "
             f"so {len(failed_sources)} note(s) still link to the old path and "
+            f"were left unrewritten: {preview}"
+        )
+    if stopped == "db_failed":
+        return (
+            "partial success: the note was moved, but the index update for the "
+            "move failed, so the link rewrites were stopped to keep the moved "
+            "note's bytes as renamed (the next index pass pairs the move). "
+            f"{len(failed_sources)} note(s) still link to the old path and "
             f"were left unrewritten: {preview}"
         )
     return (
@@ -5155,6 +6663,15 @@ async def _move_note_locked(
                         "rewritten or reindexed. Move without rewrite_links and "
                         "update that note's links in batches instead.", "resource_limit")
                     )
+                except MoveRewriteAmbiguousTarget as e:
+                    drop(read_target)
+                    return _body_refusal(
+                        f"Move aborted: a rewritten link in {e} could resolve to "
+                        "another note or disappear from the index. Nothing was moved, "
+                        "rewritten or reindexed. Choose a lowercase .md suffix and avoid link "
+                        "or code delimiters, line breaks, edge whitespace or "
+                        "repeated .md extensions.", "invalid_argument"
+                    )
                 except MoveRewriteHrefTooLong as e:
                     # Like the rewrite-count cap, this is a whole-plan
                     # failure: publishing even one oversized href would make
@@ -5351,10 +6868,16 @@ async def _move_note_locked(
         # destination target's own descriptor: the inode there has been proved
         # to be the one we moved, and the descriptor resolves no pathname.
         from src.services.indexer import _note_title  # local: avoids a cycle
-        from src.services.vault import parse_frontmatter
+        from src.services.vault import extract_tags, parse_frontmatter
 
         dest_name = PurePosixPath(to_rel).name
         moved_title: str | None = None
+        # The parsed frontmatter of the moved file, for the vector's head
+        # (#344, D6): the aliases come from the same parse as the title.
+        moved_frontmatter: dict | None = None
+        # The moved file's tags, for the vector's `B` part (#391, D6): the
+        # shared extraction over the same parse's body and frontmatter.
+        moved_tags: list[str] | None = None
         # The bytes the **rename** published, captured from the same read the
         # title derivation already performs (D9: one read, and the hash it
         # yields describes exactly the bytes that read saw). `None` when the
@@ -5365,8 +6888,15 @@ async def _move_note_locked(
             renamed_bytes = read_bytes_at(
                 dst_target, max_bytes=MAX_NOTE_BYTES, label=to_rel
             )
-            moved_frontmatter, _ = parse_frontmatter(renamed_bytes.decode("utf-8"))
-            moved_title = _note_title(moved_frontmatter, dest_name)
+            # Derive the keyword head exactly as the indexer does. A later
+            # equal-hash pass won't reparse a tag split by a literal NUL.
+            parsed_frontmatter, moved_body = parse_frontmatter(
+                canonical_note_text_strict(renamed_bytes)
+            )
+            parsed_tags = extract_tags(moved_body, parsed_frontmatter)
+            moved_title = _note_title(parsed_frontmatter, dest_name)
+            # All three together or none: the head falls back as one unit.
+            moved_frontmatter, moved_tags = parsed_frontmatter, parsed_tags
         except Exception as exc:
             # Best-effort fallback, declared: the file vanished, is no longer
             # decodable, or its frontmatter no longer parses. Derive from the
@@ -5390,6 +6920,20 @@ async def _move_note_locked(
         db_failed = False
         try:
             async with async_session() as session:
+                # **This transaction writes a keyword vector, so it is a
+                # tsvector writer like every other** (#344, D6): the title is
+                # inside the vector at weight A since 031, and a move that
+                # rewrote `title` but kept the vector would serve the old stem
+                # as a false positive and miss the new one for ever (#127 D3's
+                # class, one column over). The generation lock comes first —
+                # before any row lock, the documented order — and the keyword
+                # fingerprint is re-read under it; a wait past the statement
+                # timeout or a mismatch raises into the `except` below, the
+                # move on disk stands, the result reports the partial outcome,
+                # and the next pass's move detection (itself under the lock)
+                # repairs path, title and head. Nothing is written under a
+                # configuration the store does not certify.
+                await _enter_keyword_generation(session)
                 # **A path change invalidates the embedding certification.**
                 # `embedded_content_hash` records that the row's *current
                 # content* has been dealt with, and one of the things that
@@ -5413,16 +6957,39 @@ async def _move_note_locked(
                 # re-embedded only because the hash check selects it, and the
                 # exclusion decision is re-taken against the path it now has.
                 title = moved_title
-                if title is None:
+                head_frontmatter = moved_frontmatter
+                head_tags = moved_tags
+                if title is None or head_frontmatter is None or head_tags is None:
                     # The fallback needs the row, so it is resolved inside the
-                    # same transaction as the UPDATE.
+                    # same transaction as the UPDATE. Title, aliases and tags
+                    # fall back together, from **this owner's** row (the owner
+                    # predicate: two tenants may hold the same path) — the
+                    # stored sanitized frontmatter and the stored `tags`, one
+                    # statement (#391, D6). Best-effort; the next content
+                    # change rewrites the whole vector from the file.
                     row = (await session.execute(
-                        select(NoteMetadata.frontmatter).where(
+                        select(NoteMetadata.frontmatter, NoteMetadata.tags).where(
                             NoteMetadata.file_path == from_rel,
                             _note_owner_predicate(uid),
                         )
-                    )).scalar_one_or_none()
-                    title = _note_title(row or {}, dest_name)
+                    )).first()
+                    head_frontmatter = (row.frontmatter if row is not None else None) or {}
+                    head_tags = list((row.tags if row is not None else None) or [])
+                    title = _note_title(head_frontmatter, dest_name)
+
+                # The vector's head, from the same title and the shared
+                # aliases rule; the body part and `body_excerpt` are untouched
+                # — the content did not move. Bind names are the head's own so
+                # they cannot collide with the column assignments' binds.
+                rehead_frag, rehead_params = rehead_tsvector_sql(
+                    "head_title", "head_aliases", tags_bind="head_tags"
+                )
+                rehead_expr = text(rehead_frag).bindparams(
+                    head_title=title,
+                    head_aliases=aliases_text(head_frontmatter),
+                    head_tags=tags_text(head_tags),
+                    **rehead_params,
+                )
 
                 nm_update = (
                     update(NoteMetadata)
@@ -5433,6 +7000,7 @@ async def _move_note_locked(
                     .values(
                         file_path=to_rel,
                         title=title,
+                        content_tsvector=rehead_expr,
                         embedded_content_hash=None,
                         # Re-derive progress (#311, D3): a move is not a
                         # re-deriving pass's derivation of this row.
@@ -5490,6 +7058,28 @@ async def _move_note_locked(
                     .values(target_path=to_rel)
                 )
                 await session.execute(link_update)
+                # The change-feed `moved` event, **in this transaction** (#351,
+                # D3): this update is what tells the next pass there was no
+                # move, so an event committed separately and lost would be lost
+                # for good. Unbounded, so a failure rolls the path update back
+                # with it and takes the "DB update failed; reindex will
+                # reconcile" branch below — the pass then pairs the move by
+                # hash and records it `human/sync`: misattributed, never lost.
+                # The feed lock is the last lock this transaction takes.
+                if change_feed.is_note_path(from_rel) and change_feed.is_note_path(to_rel):
+                    await change_feed.append_events(
+                        session, uid,
+                        [change_feed.Event(
+                            "moved", path=to_rel, from_path=from_rel,
+                            content_hash=(canonical_note_hash(renamed_bytes)
+                                          if renamed_bytes is not None else None),
+                        )],
+                        source=change_feed.SOURCE_MCP,
+                        attribution=change_feed.current_attribution(),
+                        binding=(change_feed.root_binding(admitted_root)
+                                 if uid is not None else None),
+                        bounded=False,
+                    )
                 await session.commit()
         except Exception as e:
             security_events.emit(
@@ -5510,6 +7100,20 @@ async def _move_note_locked(
         # can change which hash this call may honestly report.
         moved_rewrite_bytes: bytes | None = None
         moved_rewrite_conflicted = False
+        # The rewrites this call actually published, for the change feed: on a
+        # partial completion only what was written is recorded (#351, D3).
+        rewrite_events: list = []
+        if db_failed and planned_rewrites:
+            # #351 (Codex implementation review r1): the metadata transaction —
+            # and with it the `moved` event — rolled back, so the next pass must
+            # pair the move by hash. A rewrite of the moved note's own links
+            # would change that hash and turn the move into `deleted` +
+            # `created`. Stop before any rewrite; report every source unrewritten.
+            stopped = "db_failed"
+            for remaining in planned_rewrites:
+                failed_rewrite_sources.append(remaining[0])
+                drop(remaining[1])
+            planned_rewrites = []
         for position, planned in enumerate(planned_rewrites):
             write_path, write_target, original_bytes, new_content, n = planned
             # The moved note is the one source written through the destination
@@ -5598,6 +7202,9 @@ async def _move_note_locked(
             else:
                 rewrites_done += n
                 files_modified += 1
+                rewrite_events.append(_content_event(
+                    "modified", write_target.rel, new_content.encode("utf-8")
+                ))
                 if is_moved_note:
                     # Published, so these are the bytes at the destination —
                     # exactly what `write_file_at` encoded.
@@ -5608,6 +7215,8 @@ async def _move_note_locked(
             # sources the move started with.
             drop(write_target)
 
+        if rewrite_events:
+            await _record_note_events(uid, rewrite_events)
         parts = [f"Moved {from_rel} → {to_rel}"]
         if db_failed:
             parts.append("(warning: DB update failed; reindex will reconcile)")
@@ -5658,7 +7267,19 @@ async def _move_note_locked(
             return _body_refusal(
                 message, partial_marker or "partial_completion", disposition="partial"
             )
-        return message
+        # #392: a fully successful move onto an excluded sync-conflict name
+        # says so; partial and refused outcomes are unchanged.
+        # #392 r1: backlink discovery is keyed on the source's index row,
+        # which the exclusion removed, so a link rewrite out of an excluded
+        # name cannot find the links to it. Say so rather than refuse the
+        # recovery move. Then the destination notice, if that name matches.
+        if (
+            rewrite_links
+            and settings.index_exclude_conflict_files
+            and is_conflict_copy(from_rel.rsplit("/", 1)[-1])
+        ):
+            message = f"{message}\n{CONFLICT_REWRITE_NOTICE}"
+        return _with_conflict_notice(message, to_rel)
     finally:
         for opened in targets:
             opened.close()
@@ -5755,6 +7376,14 @@ async def delete_note_impl(
                     return err
             except OSError as e:
                 return _body_refusal(f"Permanent delete failed: {e}", "io_failure")
+            await _record_note_events(uid, [change_feed.Event(
+                "deleted", path=target.rel, reason=change_feed.REASON_REMOVED
+            )])
+            # #432 D3: the absence form, after every confirmed delete (never
+            # gated: the unlink removed whatever stood at the leaf by then).
+            await _refresh_after_write(
+                uid, target, replaced=None, published=task_index.ABSENT
+            )
             return f"Permanently deleted: {path}"
 
         # One `renameat2(RENAME_NOREPLACE)` from the note's own parent
@@ -5798,6 +7427,13 @@ async def delete_note_impl(
             return _body_refusal(str(e), "io_failure")
         except OSError as e:
             return _body_refusal(f"Soft-delete failed: {e}", "io_failure")
+        await _record_note_events(uid, [change_feed.Event(
+            "deleted", path=target.rel, reason=change_feed.REASON_REMOVED
+        )])
+        # #432 D3: the absence form, after every confirmed delete.
+        await _refresh_after_write(
+            uid, target, replaced=None, published=task_index.ABSENT
+        )
         return f"Soft-deleted: {path} → {dest}"
 
 
@@ -6072,6 +7708,14 @@ async def set_frontmatter_impl(
         except OSError as e:
             return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
 
+        await _record_note_events(
+            uid, [_content_event("modified", target.rel, new_raw.encode("utf-8"))]
+        )
+        # #432: after the event, best effort and silent. A block that changes
+        # size moves every task's line number.
+        await _refresh_after_write(
+            uid, target, replaced=raw_bytes, published=new_raw.encode("utf-8")
+        )
         summary: list[str] = []
         if set_keys:
             summary.append(f"set: {', '.join(set_keys)}")
@@ -6322,6 +7966,9 @@ async def write_file_impl(
                 f"max {cap:,} — {cap_name}). No file was written.", "size_limit")
             )
 
+        # Whether an incumbent stood here, for the event's kind only (#351): a
+        # wrong guess mislabels `created`/`modified`, both content events.
+        had_incumbent = overwrite and target.lstat() is not None
         try:
             err, _ = await _confirmed_publication(  # #88
                 uid,
@@ -6341,6 +7988,23 @@ async def write_file_impl(
             return _body_refusal(str(e), "validation_failed")
         except OSError as e:
             return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
+        if change_feed.is_note_path(target.rel):
+            await _record_note_events(uid, [_content_event(
+                "modified" if had_incumbent else "created", target.rel, data
+            )])
+            # #432: after the event, best effort and silent, after EVERY
+            # publication to a note path. Never keyed on `had_incumbent`:
+            # that is sampled before the publication, and a note moved onto
+            # the path in between would be overwritten without a refresh
+            # (impl review r1). The replaced bytes are known only when the
+            # publication was bound to them (`expected=incumbent`); otherwise
+            # they are unknown and assumed to have held a task. A genuine
+            # creation finds no index row: `not_indexed`, nothing written.
+            await _refresh_after_write(
+                uid, target,
+                replaced=incumbent if incumbent is not None else _UNKNOWN_BYTES,
+                published=data,
+            )
         result = f"Wrote {len(data):,} bytes to {path}"
         if over_cap or len(data) > read_cap:
             return result + (
@@ -6987,6 +8651,13 @@ async def import_from_url_impl(url: str, path: str, overwrite: bool = False) -> 
     except OSError as e:
         return _body_refusal(f"Could not write {rel}: {e}", "io_failure")
 
+    if change_feed.is_note_path(rel):
+        h = written.get("note_hash")
+        await _record_note_events(_uid, [change_feed.Event(
+            "modified" if fingerprint is not None else "created", path=rel,
+            content_hash=h,
+            reason=None if h is not None else change_feed.REASON_NOT_INDEXABLE,
+        )])
     return (
         f"Imported {written['size']:,} bytes to {rel}\n"
         f"sha256: {written['sha256']}\n"
@@ -7233,6 +8904,8 @@ async def delete_file_impl(
         return _body_refusal(str(e), "validation_failed")
     except OSError as e:
         return _body_refusal(f"Failed to delete {rel}: {e}", "io_failure")
+    # No change-feed event (#351): this tool refuses every `.md` path above,
+    # so it never removes a note; `delete_note` records note deletions.
     if precondition_refusal is not None:
         return precondition_refusal
     if permanent:
@@ -7241,3 +8914,1865 @@ async def delete_file_impl(
         f"Moved {rel} to {dest}. It is out of the vault's visible tree but still "
         "on disk; pass permanent=True to unlink instead."
     )
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# list_tasks and task_agenda: the #350 row helpers (#428 wiring below)
+# ════════════════════════════════════════════════════════════════════════════
+#
+# The query and the page renderer moved to `src/services/task_query.py` and
+# `src/mcp_server/task_render.py` (#428, D12/D13). What stays here are the
+# #350 row and header helpers `task_render` builds on (it imports this module
+# lazily, at call time): every note-controlled field goes through `_one_line`
+# and the path through `_escape_task_path`, so a note cannot forge a
+# server-authored line (#344, Codex C-2).
+
+#: The retired #350 cursor version. `list_tasks` refuses it since #428 (D12:
+#: a deliberate one-time break); `encode_task_cursor` is kept so the tests
+#: can mint one and see it refused.
+LIST_TASKS_CURSOR_VERSION = 1
+#: Fixed bounds of D7, each pinned by `tests/test_list_tasks_render.py`.
+LIST_TASKS_HEADER_MAX = 480
+LIST_TASKS_FOOTER_MAX = 200
+LIST_TASKS_ABBREVIATED_STRUCTURE_MAX = 120
+LIST_TASKS_ECHO_MAX = 64
+#: The path of an abbreviated row may use the room left for path and text
+#: minus this much, so some text always shows.
+_ABBREVIATED_TEXT_RESERVE = 40
+
+_PATH_ESCAPE_RE = re.compile(r"[^\S ]|[\\`]")
+
+
+def _task_owner_discriminator(uid: int | None) -> str:
+    """`o`: bound to the owner scope, never to a credential, and no raw id."""
+    scope = "owner:null" if uid is None else f"owner:{uid}"
+    return hashlib.sha256(scope.encode("utf-8")).hexdigest()[:16]
+
+
+def _task_path_hash(path: str) -> str:
+    """`h`: the first 32 hex of SHA-256 over the path's UTF-8 bytes — the
+    same expression the compact-cursor resolution evaluates in SQL."""
+    return hashlib.sha256(path.encode("utf-8")).hexdigest()[:32]
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def encode_task_cursor(*, owner: str, filters: str, due_key: str, path: str,
+                       line: int, compact: bool) -> str:
+    """The retired version-1 `next` token (#350 D8), which `list_tasks` now
+    refuses (#428 D12). Kept for the tests that prove the refusal."""
+    payload: dict = {"v": LIST_TASKS_CURSOR_VERSION, "o": owner, "f": filters,
+                     "d": due_key}
+    if compact:
+        payload["h"] = _task_path_hash(path)
+    else:
+        payload["p"] = path
+    payload["l"] = line
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return _b64url(raw.encode("utf-8"))
+
+
+def _escape_task_path(path: str) -> str:
+    """The path, exact and on one line: every whitespace character other than
+    U+0020 — each one `_one_line` would collapse — is shown as an escape, and
+    a literal backslash is doubled, so the rendering is injective: `a\\nb.md`
+    (backslash, n) and `a<LF>b.md` never look alike (Codex round 1).
+
+    A backtick is escaped too, as the generic `\\u0060` (#428 Codex round
+    2): every task tool prints the path inside a backtick-delimited field,
+    and since #428 that row is the handle the write tools act on, so NO
+    backtick character from a path may reach the output — not even an
+    escaped one a reader could skim past. Unescaping: a doubled backslash →
+    a backslash; `\\n` / `\\r` / `\\t`; `\\uXXXX` → that character. The
+    result is the original path, which is what the write tools take."""
+    def _esc(m: re.Match) -> str:
+        ch = m.group(0)
+        return {"\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(
+            ch, f"\\u{ord(ch):04x}"
+        )
+
+    return _PATH_ESCAPE_RE.sub(_esc, path)
+
+
+def _echo_path(path: str, limit: int = LIST_TASKS_ECHO_MAX) -> str:
+    """A path echo (a header or query-line value) at most `limit` characters:
+    escaped like a row's path, cut around `…` without splitting an escape."""
+    escaped = _escape_task_path(path)
+    return escaped if len(escaped) <= limit else _cut_escaped_path(path, limit)
+
+
+def _cut_escaped_path(path: str, room: int) -> str:
+    """First and last characters of the escaped path around `…`, at most
+    `room` characters, never splitting an escape."""
+    pieces = [_escape_task_path(ch) for ch in path]
+    budget = max(room - 1, 2)
+    head: list[str] = []
+    tail: list[str] = []
+    used = 0
+    i, j = 0, len(pieces) - 1
+    take_head = True
+    while i <= j:
+        piece = pieces[i] if take_head else pieces[j]
+        if used + len(piece) > budget:
+            break
+        used += len(piece)
+        if take_head:
+            head.append(piece)
+            i += 1
+        else:
+            tail.append(piece)
+            j -= 1
+        take_head = not take_head
+    return "".join(head) + "…" + "".join(reversed(tail))
+
+
+def _echo(value: str) -> str:
+    shown = _one_line(value)
+    if len(shown) > LIST_TASKS_ECHO_MAX:
+        shown = shown[: LIST_TASKS_ECHO_MAX - 1] + "…"
+    return shown
+
+
+def render_task_header(*, status: str, folder: str | None, due_by: str | None,
+                       scheduled_by: str | None, tags: list[str] | None,
+                       shown: int, more: bool, not_scanned: int, failed: int,
+                       capped: int, cut_tags: int | None) -> str:
+    parts = [f"Tasks — status: {status}"]
+    if folder:
+        parts.append(f"folder: {_echo_path(folder)}")
+    if due_by:
+        parts.append(f"due by: {_echo(due_by)}")
+    if scheduled_by:
+        parts.append(f"scheduled by: {_echo(scheduled_by)}")
+    if tags:
+        parts.append(f"tags: {_echo(' '.join('#' + t for t in tags))}")
+    parts += [
+        f"shown: {shown}",
+        f"more: {'yes' if more else 'no'}",
+        f"not yet scanned for tasks: {not_scanned} notes",
+        f"tasks could not be indexed: {failed} notes",
+        f"over the task cap: {capped} notes",
+    ]
+    if cut_tags is not None:
+        parts.append(f"tasks with cut tags: {cut_tags}")
+    return " — ".join(parts)
+
+
+def render_incomplete_notice(not_scanned: int, failed: int) -> str | None:
+    """The closing notice when the list is known to be incomplete."""
+    reasons = []
+    if not_scanned:
+        reasons.append("notes not yet scanned for tasks")
+    if failed:
+        reasons.append("tasks that could not be indexed")
+    if not reasons:
+        return None
+    # Short on purpose: it is reserved before any row at the 1,000 minimum
+    # cap (design D7); the counts are in the header.
+    return "Incomplete list: " + " and ".join(reasons) + "."
+
+
+def _task_fields(row) -> list[str]:
+    fields = []
+    for label, value in (("due", row["due"]), ("scheduled", row["scheduled"]),
+                         ("start", row["start"]), ("done", row["done_on"])):
+        if value is not None:
+            fields.append(f"{label} {value.isoformat()}")
+    if row["priority"]:
+        fields.append(f"priority {row['priority']}")
+    return fields
+
+
+def render_task_row(row) -> str:
+    """One server-authored line for one task (design D7)."""
+    head = f"- [{row['status_char']}] `{_escape_task_path(row['file_path'])}`:{row['line']}"
+    parts = [head, *_task_fields(row)]
+    if row["tags"]:
+        parts.append("tags " + " ".join("#" + _one_line(t) for t in row["tags"]))
+    if row["tags_cut"]:
+        parts.append("tags cut")
+    if row["heading_path"]:
+        parts.append(f"under: {_one_line(row['heading_path'])}")
+    label = (f"text (cut at {TASK_TEXT_MAX_CHARS} chars):" if row["text_cut"]
+             else "text:")
+    parts.append(f"{label} {_one_line(row['text'])}")
+    return " — ".join(parts)
+
+
+def render_abbreviated_task_row(row, room: int) -> str:
+    """A first row that does not fit in full (design D7): dates and priority
+    kept, tags and heading dropped with a note, text cut to the room, the path
+    cut around `…` only when it alone cannot fit. Ends `— abbreviated`."""
+    notes = []
+    if row["tags"] or row["tags_cut"]:
+        notes.append("tags omitted")
+    if row["tags_cut"]:
+        # Never let an abbreviated row hide that the stored tags are
+        # incomplete (Codex round 1).
+        notes.append("tags cut")
+    if row["heading_path"]:
+        notes.append("heading omitted")
+    escaped = _escape_task_path(row["file_path"])
+    marker = f"- [{row['status_char']}] "
+    line_part = f"`:{row['line']}"
+    fields = _task_fields(row)
+
+    def assemble(path_shown: str, path_cut: bool, text_shown: str, text_cut: bool) -> str:
+        parts = [marker + "`" + path_shown + line_part, *fields, *notes]
+        if path_cut:
+            parts.append("path cut")
+        label = "text (cut):" if text_cut else "text:"
+        parts.append(f"{label} {text_shown}")
+        parts.append("abbreviated")
+        return " — ".join(parts)
+
+    text = _one_line(row["text"])
+    skeleton = len(assemble("", True, "", True))
+    path_and_text = max(room - skeleton, 0)
+    path_cut = len(escaped) > path_and_text - _ABBREVIATED_TEXT_RESERVE
+    path_shown = (_cut_escaped_path(row["file_path"], max(path_and_text - _ABBREVIATED_TEXT_RESERVE, 3))
+                  if path_cut else escaped)
+    text_room = max(room - len(assemble(path_shown, path_cut, "", True)), 0)
+    text_cut = bool(row["text_cut"]) or len(text) > text_room
+    return assemble(path_shown, path_cut, text[:text_room], text_cut)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# The task tools (#428): list_tasks, task_agenda, complete_task, update_task,
+# add_task
+# ════════════════════════════════════════════════════════════════════════════
+#
+# Thin wiring. The two read tools delegate to `task_query` (validation, one
+# `REPEATABLE READ, READ ONLY` snapshot) and `task_render` (the bounded page).
+# The three write tools run `edit_note`'s safety envelope piece by piece, in
+# the normative order of design D2, around the pure planners of `task_write`:
+# the id is re-resolved from the bytes read through the anchored descriptor,
+# the plan is verified, and publication is bound to exactly those bytes
+# (`write_file_at(expected=existing_bytes)`). After a confirmed publication the
+# note's task rows are refreshed (`task_index`, D10) and then the change-feed
+# event is recorded. Usage params never carry task text, description or
+# context (D17).
+
+#: D2: attempts in total when publication meets an in-call conflict and the
+#: caller supplied no `expected_hash`. Nothing is carried between attempts.
+TASK_WRITE_MAX_ATTEMPTS = 3
+#: Longest id the grammar admits is 23 characters (`<12 hex>.9999of9999`);
+#: anything longer is refused pre-body like any over-long argument.
+TASK_ID_ARG_MAX_CHARS = 64
+#: Note-controlled text quoted in a refusal or a similar-task listing.
+_TASK_QUOTE_MAX = 120
+_TASK_STATUSES_WRITABLE = ("open", "in_progress", "cancelled")
+_TASK_CLEARABLE = ("due", "scheduled", "start", "priority", "recurrence")
+
+
+def _task_now():
+    """The clock the task tools resolve "today" against: `None` is the real
+    clock. A test replaces this function to pin a date (D19)."""
+    return None
+
+
+def _task_clock() -> datetime:
+    """ONE clock reading per call (D19): every relative date, "today", the
+    validation and the query of a call all see the same instant, so no check
+    can disagree with the query across midnight."""
+    return _task_now() or datetime.now(timezone.utc)
+
+
+async def _effective_task_settings(uid: int | None):
+    """The caller's `EffectiveTaskSettings`, read once per call (D14)."""
+    async with async_session() as session:
+        return await task_settings_service.effective(session, uid)
+
+
+def _query_refusal(refusal: "task_query.QueryRefusal") -> BodyOutcome:
+    """A `task_query` / `task_render` refusal, one to one (nothing written:
+    a read)."""
+    return _body_refusal(refusal.prose, refusal.code)
+
+
+@_tracked(
+    "list_tasks",
+    ["folder", "status", "due_by", "scheduled_by", "tags", "limit", "cursor",
+     "due_from", "scheduled_from", "done_from", "done_by", "undated", "has_due",
+     "text", "priority", "recurring", "exclude_tags", "path", "order_by",
+     "detail", "context", "scope"],
+    arg_char_caps={
+        "cursor": task_query.CURSOR_MAX_CHARS,
+        "folder": MAX_PATH_CHARS,
+        "path": MAX_PATH_CHARS,
+        "text": task_query.TEXT_MAX_CHARS,
+    },
+)
+async def list_tasks_impl(
+    folder: str | None = None,
+    status: str = "open",
+    due_by: str | None = None,
+    scheduled_by: str | None = None,
+    tags: list[str] | None = None,
+    limit: int = task_query.DEFAULT_LIMIT,
+    cursor: str | None = None,
+    due_from: str | None = None,
+    scheduled_from: str | None = None,
+    done_from: str | None = None,
+    done_by: str | None = None,
+    undated: bool | None = None,
+    has_due: bool | None = None,
+    text: str | None = None,
+    priority: list[str] | None = None,
+    recurring: bool | None = None,
+    exclude_tags: list[str] | None = None,
+    path: str | None = None,
+    order_by: str = "due",
+    detail: str = "full",
+    context: bool = False,
+    scope: str = "default",
+) -> str:
+    """Checkbox tasks from the index (#350, #428 D12). See `server.list_tasks`.
+
+    `text` is logged like `keyword_search`'s `query` (the caller's search
+    terms, not note content; D17).
+    """
+    args = task_query.ListTasksArgs(
+        folder=folder, status=status, due_by=due_by, scheduled_by=scheduled_by,
+        tags=tags, limit=limit, cursor=cursor, due_from=due_from,
+        scheduled_from=scheduled_from, done_from=done_from, done_by=done_by,
+        undated=undated, has_due=has_due, text=text, priority=priority,
+        recurring=recurring, exclude_tags=exclude_tags, path=path,
+        order_by=order_by, detail=detail, context=context, scope=scope,
+    )
+    now = _task_clock()
+    # Every argument is validated against the caller's EFFECTIVE settings and
+    # this call's one clock reading — the zone decides what `today` is, so a
+    # date-order check under any other zone could refuse a valid query
+    # (verifier, #428). The settings read is the only statement before it.
+    uid = current_user_id.get()
+    effective = await _effective_task_settings(uid)
+    pre = task_query.normalise_list_args(args, effective, now=now)
+    if isinstance(pre, task_query.QueryRefusal):
+        return _query_refusal(pre)
+    page = await task_query.list_tasks_query(
+        uid, args, effective, now=now, session_factory=async_session
+    )
+    if isinstance(page, task_query.QueryRefusal):
+        return _query_refusal(page)
+    out = task_render.render_list_tasks(page, budget=settings.max_read_response_chars)
+    if isinstance(out, task_query.QueryRefusal):
+        return _query_refusal(out)
+    return out
+
+
+@_tracked(
+    "task_agenda",
+    ["date", "days", "folder", "tags", "exclude_tags", "scope"],
+    arg_char_caps={"folder": MAX_PATH_CHARS},
+)
+async def task_agenda_impl(
+    date: str = "today",
+    days: int = 7,
+    folder: str | None = None,
+    tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+    scope: str = "default",
+) -> str:
+    """The dated overview of open tasks (#428 D13). See `server.task_agenda`."""
+    budget = settings.max_read_response_chars
+    if budget < task_render.AGENDA_MIN_BUDGET:
+        # Decided by configuration alone: refused before any statement.
+        return _query_refusal(task_render.cap_refusal(
+            budget, task_render.AGENDA_MIN_BUDGET, what="task_agenda"))
+    uid = current_user_id.get()
+    effective = await _effective_task_settings(uid)
+    page = await task_query.task_agenda_query(
+        uid,
+        task_query.AgendaArgs(date=date, days=days, folder=folder, tags=tags,
+                              exclude_tags=exclude_tags, scope=scope),
+        effective, now=_task_clock(), session_factory=async_session,
+    )
+    if isinstance(page, task_query.QueryRefusal):
+        return _query_refusal(page)
+    out = task_render.render_task_agenda(page, budget=budget)
+    if isinstance(out, task_query.QueryRefusal):
+        return _query_refusal(out)
+    return out
+
+
+# ── the write envelope (D2, D3, D16) ────────────────────────────────────────
+
+
+def _task_refusal(prose: str, code: str, path: str | None) -> BodyOutcome:
+    """A typed task-tool refusal: `nothing_written: true` and the path (D16)."""
+    return BodyOutcome(
+        prose,
+        refusals.Refusal(code=code, path=_precondition_path(path), nothing_written=True),
+    )
+
+
+def _task_quote(value: str | None, limit: int = _TASK_QUOTE_MAX) -> str:
+    """Note-controlled text on one line, cut at `limit` with `…`."""
+    shown = _one_line(value or "")
+    return shown if len(shown) <= limit else shown[: limit - 1] + "…"
+
+
+def _task_ref_line(ref, *, with_path: bool) -> str:
+    """One `TaskRef` as a listing line: `path:line id — text`."""
+    where = f"`{_escape_task_path(ref.path)}`:{ref.line}" if with_path and ref.path else f"line {ref.line}"
+    return f"- {where} id {ref.id or 'pending'} — {_task_quote(ref.text, 80)}"
+
+
+def _task_write_refusal(tool: str, path: str, r: "task_write.TaskWriteRefusal") -> BodyOutcome:
+    """A planner refusal, one to one onto its code (D16). The section-write
+    defects reuse `edit_note`'s messages (same shapes, same repair)."""
+    if r.code == "content_unsafe" and isinstance(r.detail, tuple) and r.detail:
+        if r.detail[0] == "frontmatter_defect":
+            return _frontmatter_defect_error(tool, path, r.detail[1])
+        if r.detail[0] == "unmatched_fence":
+            err = _unmatched_fence_error(path, r.detail[1], r.detail[2])
+            if err is not None:
+                return err.with_prose(err.prose.replace("edit_note:", f"{tool}:", 1))
+    reason = r.reason.rstrip(".")
+    if r.code == refusals.PRECONDITION_REQUIRED:
+        return _precondition_refusal(
+            f"{tool}: {reason}. Nothing was written.", refusals.PRECONDITION_REQUIRED, path=path)
+    prose = f"{tool}: `{_escape_task_path(path)}`: {reason}. Nothing was written."
+    if r.matches:
+        with_path = r.code == "duplicate_task"
+        prose += "\n" + "\n".join(_task_ref_line(m, with_path=with_path) for m in r.matches)
+    return _task_refusal(prose, r.code, path)
+
+
+def _task_id_error(tool: str, task_id, expected_hash, path: str) -> BodyOutcome | None:
+    """D2 step 2 for `complete_task` / `update_task`: the id grammar, and a
+    suffixed id without `expected_hash` refused at entry, before any read
+    (D1/D3: in every deployment mode)."""
+    parsed = task_line.parse_id(task_id)
+    if parsed is None:
+        return _task_refusal(
+            f"{tool}: id is not a task id. An id is 12 lowercase hex characters, "
+            "optionally followed by `.<i>of<n>`, exactly as a `list_tasks` or "
+            "`task_agenda` row prints it. Nothing was written.",
+            "invalid_argument", path,
+        )
+    if parsed.suffixed and expected_hash is None:
+        return _precondition_refusal(
+            f"{tool}: the id `{task_id}` names one of several identical task lines "
+            "by position, so it is accepted only together with expected_hash. "
+            "Call read_note on the note and pass its content_hash as "
+            "expected_hash. Nothing was written.",
+            refusals.PRECONDITION_REQUIRED, path=path,
+        )
+    return None
+
+
+class _TaskDates:
+    """D19: every date argument of one call, resolved once in the caller's
+    task timezone, with what was relative recorded for the response echo."""
+
+    def __init__(self, tool: str, path: str, effective, now):
+        self.tool = tool
+        self.path = path
+        self.effective = effective
+        self.now = now
+        self.today = task_dates.today(effective.timezone, now=now)
+        self.echo: list[str] = []
+        self.used_today = False
+
+    def resolve(self, name: str, value, *, default_today: bool = False):
+        """`(date | None, refusal | None)`."""
+        if value is None and not default_today:
+            return None, None
+        given = "today" if value is None else value
+        got = task_dates.resolve(given, self.effective.timezone, now=self.now)
+        if isinstance(got, task_dates.InvalidDate):
+            return None, _task_refusal(
+                f"{self.tool}: {name} must be YYYY-MM-DD, today, tomorrow, "
+                f"yesterday, +Nd or -Nd ({got.reason}). Nothing was written.",
+                "invalid_argument", self.path,
+            )
+        if value is None or task_dates.is_relative(given):
+            self.used_today = True
+            self.echo.append(f"{name}: {_task_quote(str(given), 16)}={got.isoformat()}")
+        return got, None
+
+    def line(self) -> str | None:
+        """The D16 dates line, when a relative date or "today" was used."""
+        if not self.used_today:
+            return None
+        zone = self.effective.timezone
+        if self.effective.timezone_fallback:
+            zone += " (configured zone unavailable)"
+        parts = [f"timezone: {zone}", f"today: {self.today.isoformat()}", *self.echo]
+        return "dates — " + " — ".join(parts)
+
+
+def _task_tags_error(tool: str, name: str, value, path: str):
+    """`(tuple of tags, refusal | None)` for a tag-list argument."""
+    if value is None:
+        return (), None
+    if not isinstance(value, list) or len(value) > task_line.MAX_NEW_TASK_TAGS:
+        return (), _task_refusal(
+            f"{tool}: {name} accepts a list of at most {task_line.MAX_NEW_TASK_TAGS} "
+            "tags. Nothing was written.", "invalid_argument", path)
+    for tag in value:
+        bare = tag[1:] if isinstance(tag, str) and tag.startswith("#") else tag
+        if not task_line.valid_tag(bare):
+            return (), _task_refusal(
+                f"{tool}: every {name} entry must be an inline tag — a letter, then "
+                "letters, digits, `_`, `/` or `-`, at most 128 characters, a "
+                "leading `#` optional. Nothing was written.", "invalid_argument", path)
+    return tuple(value), None
+
+
+def _task_text_error(tool: str, name: str, value, path: str) -> BodyOutcome | None:
+    if value is None:
+        return None
+    got = task_line.validate_description(value)
+    if isinstance(got, task_line.TaskLineRefusal):
+        return _task_refusal(
+            f"{tool}: {name}: {got.reason}. It must be one line of 1–1,000 "
+            "characters with no Tasks-plugin field emoji and no `^block` suffix. "
+            "Nothing was written.", "invalid_argument", path)
+    return None
+
+
+def _task_priority_error(tool: str, value, path: str) -> BodyOutcome | None:
+    if value is None or value in task_line.PRIORITY_SYMBOLS:
+        return None
+    return _task_refusal(
+        f"{tool}: priority must be highest, high, medium, low or lowest. "
+        "Nothing was written.", "invalid_argument", path)
+
+
+def _task_recurrence_error(tool: str, value, path: str) -> BodyOutcome | None:
+    if value is None:
+        return None
+    rule = task_recurrence.parse_rule(value) if isinstance(value, str) else None
+    if isinstance(rule, task_recurrence.Rule):
+        return None
+    return _task_refusal(
+        f"{tool}: the recurrence rule is outside the supported grammar (every "
+        "day / N days / weekday / week / N weeks / week on <weekday>[, …] / "
+        "<weekday>[, …] / month / N months / month on the <Nth> / month on the "
+        "last / year / N years / <month> on the <Nth>, optionally `when done`). "
+        "Nothing was written.", "recurrence_unsupported", path)
+
+
+def _task_diff(path: str, old: str, new: str) -> str:
+    import difflib
+
+    # The lines keep their own terminators; the default `lineterm` ends the
+    # `---` / `+++` / `@@` header lines, which `lineterm=""` ran together.
+    return "".join(difflib.unified_diff(
+        old.splitlines(keepends=True), new.splitlines(keepends=True),
+        fromfile=path, tofile=path,
+    ))
+
+
+async def _refresh_task_rows(uid: int | None, target, published: bytes):
+    """D10 R1, after a confirmed publication. Never raises; a refresh that
+    cannot run leaves the write standing (`index: may lag (<code>)`)."""
+    try:
+        root = _vault_root(uid)
+    except Exception:  # noqa: BLE001 - the write stands; the pass converges
+        return task_index.RefreshResult(task_index.LAGGED, task_index.LAG_ROOT_CHANGED)
+    return await task_index.refresh_note_tasks(
+        uid=uid, root=root, target=target, rel=target.rel, published=published
+    )
+
+
+class _TaskParentChanged(Exception):
+    """A changed path cannot be retried as a content edit on the pinned file."""
+
+    def __init__(self, path: str):
+        super().__init__(path)
+        self.path = path
+
+    def refusal(self):
+        return _concurrent_write_refusal(
+            f"Could not confirm the original folder for `{_escape_task_path(self.path)}`. "
+            "Nothing was written.", self.path)
+
+
+def _check_task_parent(target: MutableTarget, path: str) -> None:
+    """Compare the caller's path again, but publish only through the original descriptor."""
+    if not settings.write_precondition_required:
+        return
+    try:
+        with open_mutable(path, user_id=target.user_id) as current:
+            if (
+                current.rel == target.rel
+                and current.parent_fd is not None and target.parent_fd is not None
+                and os.path.samestat(os.fstat(current.root_fd), os.fstat(target.root_fd))
+                and os.path.samestat(os.fstat(current.parent_fd), os.fstat(target.parent_fd))
+            ):
+                return
+    except (OSError, ValueError, vault_fs.VaultFSError) as exc:
+        raise _TaskParentChanged(path) from exc
+    raise _TaskParentChanged(path)
+
+
+async def _run_task_write(
+    *,
+    tool: str,
+    path: str,
+    expected_hash: str | None,
+    dry_run: bool,
+    plan_fn,
+    describe,
+    after_plan=None,
+    within_move: tuple[MutableTarget, str] | None = None,
+):
+    """D2 steps 3–16 for one task write. `plan_fn(text)` is a pure planner
+    (run off the event loop); `describe(plan, rel, extra, dry_run)` renders
+    the D16 lines — in a dry run its heading says what *would* happen, so no
+    line of a dry run asserts a write; `after_plan(plan, rel)` (add_task's
+    index-side duplicate scan) may return a refusal, else its result is passed
+    to `describe` as `extra`.
+
+    **The bounded retry (D2).** When publication reports an in-call conflict
+    and the caller supplied no `expected_hash`, the whole sequence repeats from
+    the read — re-read, re-resolve, re-plan, re-verify, publish — at most
+    `TASK_WRITE_MAX_ATTEMPTS` times in total; nothing is carried between
+    attempts. With `expected_hash` there is no retry. All attempts run inside
+    the one `_tracked` call, so the gates, the quota, the usage row and the
+    change-feed event happen once.
+    """
+    uid = current_user_id.get()
+    # D2 step 3: ahead of `open_mutable` and every read.
+    if err := _precondition_syntax_error(tool, expected_hash, path=path):
+        return err
+    # A same-note move already pinned the file when it classified the paths.
+    # Reopening an alias here could silently select a byte-identical decoy.
+    anchor, to_path = within_move or (None, None)
+    try:
+        opened = nullcontext(anchor) if anchor is not None else open_mutable(path, user_id=uid)
+    except ValueError as e:
+        return _body_refusal(str(e), "validation_failed")
+    with opened as target:
+        if err := _leaf_state_error(
+            target, path,
+            missing=f"Note not found: `{_escape_task_path(path)}`. {tool} never creates a note; "
+            "use create_note to create it.",
+        ):
+            return err
+        rel = target.rel
+        cap_name, cap_bytes = _note_precondition_cap()
+        may_retry = expected_hash is None
+        for attempt in range(1, TASK_WRITE_MAX_ATTEMPTS + 1):
+            try:
+                existing_bytes = read_bytes_at(target, max_bytes=cap_bytes, label=path)
+            except ValueError as e:
+                # D3: the (path, id) pair satisfies required mode for these
+                # tools (add_task is exempt), so the ladder runs unenforced;
+                # a supplied hash is still compared.
+                if err := _precondition_error(
+                    tool, path, None, expected_hash, cap_name=cap_name,
+                    cap_bytes=cap_bytes, over_cap=True, enforceable=False,
+                ):
+                    return err
+                return _body_refusal(f"Failed to read {path}: {e}", "size_limit")
+            except Exception as e:  # noqa: BLE001 - ELOOP and friends: a refusal
+                return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
+
+            if err := _precondition_error(
+                tool, path, existing_bytes, expected_hash,
+                cap_name=cap_name, cap_bytes=cap_bytes, enforceable=False,
+            ):
+                return err
+            try:
+                existing = existing_bytes.decode("utf-8")
+            except Exception as e:  # noqa: BLE001
+                return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
+
+            # D2 steps 8–10: resolve the id from THESE bytes, plan, verify.
+            # About a second for a 5,000-task note, so off the event loop.
+            plan = await asyncio.to_thread(plan_fn, existing)
+            if isinstance(plan, task_write.TaskWriteRefusal):
+                return _task_write_refusal(tool, rel, plan)
+            extra = None
+            if after_plan is not None:
+                extra = await after_plan(plan, rel)
+                if isinstance(extra, BodyOutcome):
+                    return extra
+            if not plan.changed:
+                timing.record("task_refresh", "skipped")
+                return f"No changes for `{_escape_task_path(rel)}` — nothing was written."
+            if err := _note_size_error(plan.new_text):
+                return err
+            new_text = plan.new_text
+            new_bytes = new_text.encode("utf-8")
+            if dry_run:
+                timing.record("task_refresh", "skipped")
+                lines = ["Dry run — nothing was written.",
+                         *describe(plan, rel, extra, True)]
+                lines.append("diff:")
+                # The diff BODY is note content (prefixed `+`/`-`/` `, so no
+                # line of it can start a row); only its header names the path.
+                lines.append(_task_diff(_escape_task_path(rel), existing, new_text))
+                return "\n".join(lines)
+
+            def publish(c):
+                _check_task_parent(target, path)
+                if to_path is not None and to_path != path:
+                    _check_task_parent(target, to_path)
+                return write_file_at(target, new_text, expected=existing_bytes, confirmation=c)
+
+            try:
+                err, _ = await _confirmed_publication(uid, publish)
+                if err:
+                    return err
+            except _TaskParentChanged as exc:
+                return exc.refusal()
+            except (ValueError, RuntimeError, vault_fs.VaultFSError) as e:
+                if _is_in_call_conflict(e):
+                    if may_retry and attempt < TASK_WRITE_MAX_ATTEMPTS:
+                        continue
+                    if may_retry:
+                        timing.record("task_write_attempts", attempt)
+                        return _concurrent_write_refusal(
+                            f"{e} — {attempt} attempts, each re-reading the note and "
+                            "re-resolving the task, met a concurrent change. Nothing "
+                            "was written; call again.", path)
+                    return _concurrent_write_refusal(str(e), path)
+                return _body_refusal(str(e), "validation_failed")
+            except OSError as e:
+                return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
+            if attempt > 1:
+                timing.record("task_write_attempts", attempt)
+            # D10: publish → refresh → change-feed event.
+            refresh = await _refresh_task_rows(uid, target, new_bytes)
+            timing.record("task_refresh", refresh.usage)
+            await _record_note_events(uid, [_content_event("modified", rel, new_bytes)])
+            lines = describe(plan, rel, extra, False)
+            lines.append(f"content_hash: {content_hash_for_bytes(new_bytes)}")
+            lines.append(refresh.line)
+            return "\n".join(lines)
+    raise AssertionError("unreachable: every attempt returns or continues")  # pragma: no cover
+
+
+def _plan_line(plan, kind: str) -> str | None:
+    for nl in plan.new_lines:
+        if nl.kind == kind:
+            return nl
+    return None
+
+
+def _target_lines(plan) -> list[str]:
+    nl = _plan_line(plan, "target")
+    out = []
+    if nl is not None:
+        out.append(f"line {nl.line}: {_one_line(nl.text)}")
+    out.append(f"id: {plan.new_ids.get('target') or 'none (the line no longer parses as a task)'}")
+    return out
+
+
+def _task_rule_note(plan, line: int, effective) -> str | None:
+    """#434 D7: the statement that the line a task write wrote (or would
+    write, in a dry run) is not a task under the caller's effective rule, so
+    default listings will not show it. Decided by `task_rule.extracted_is_task`
+    over the written bytes' own extraction (`tasks.tasks_from_note_text`,
+    via the planner's memo). None under `all`, for a task, or when the line
+    no longer parses as a task. Never changes the write or its outcome."""
+    if not task_rule.in_force(effective):
+        return None
+    task = task_write.extracted_task_at(plan.new_text, line)
+    if task is None or task_rule.extracted_is_task(task, effective):
+        return None
+    return task_rule.not_task_note(effective)
+
+
+def _context_lines(plan) -> list[str]:
+    return [f"context line {nl.line}: {_one_line(nl.text)}"
+            for nl in plan.new_lines if nl.kind == "context"]
+
+
+@_tracked(
+    "complete_task",
+    ["path", "id", "done_on", "dry_run", "expected_hash"],
+    transforms={"expected_hash": lambda v: v is not None},
+    write_class=True,
+    arg_char_caps={"path": MAX_PATH_CHARS, "id": TASK_ID_ARG_MAX_CHARS},
+)
+async def complete_task_impl(
+    path: str,
+    id: str,
+    done_on: str | None = None,
+    dry_run: bool = False,
+    expected_hash: str | None = None,
+) -> str:
+    """Mark one task done; a recurring task's next occurrence is written in
+    the same publication or the call is refused (#428 D6/D7). See
+    `server.complete_task`."""
+    tool = "complete_task"
+    if err := _require_write():
+        return err
+    if err := _task_id_error(tool, id, expected_hash, path):
+        return err
+    uid = current_user_id.get()
+    effective = await _effective_task_settings(uid)
+    dates = _TaskDates(tool, path, effective, _task_clock())
+    done, err = dates.resolve("done_on", done_on, default_today=True)
+    if err:
+        return err
+    if effective.set_created_date:
+        dates.used_today = True  # a next occurrence would carry ➕ today
+    args = task_write.CompleteArgs(id=id, done_on=done, hash_supplied=expected_hash is not None)
+    today = dates.today
+
+    def describe(plan, rel, _extra, dry_run):
+        verb = "Would complete" if dry_run else "Completed"
+        lines = [f"{verb} task in `{_escape_task_path(rel)}`", *_target_lines(plan)]
+        if plan.replaced_status not in (None, " "):
+            lines.append(f"replaced marker: `{_one_line(plan.replaced_status)}`")
+        nxt = _plan_line(plan, "next")
+        if nxt is not None:
+            lines.append(f"next occurrence, line {nxt.line} ({plan.position}): {_one_line(nxt.text)}")
+            lines.append(f"next id: {plan.new_ids.get('next') or 'none'}")
+        if (dl := dates.line()) is not None:
+            lines.append(dl)
+        return lines
+
+    return await _run_task_write(
+        tool=tool, path=path, expected_hash=expected_hash, dry_run=dry_run,
+        plan_fn=lambda text: task_write.plan_complete(text, args, effective, today),
+        describe=describe,
+    )
+
+
+@_tracked(
+    "update_task",
+    ["path", "id", "status", "clear", "dry_run", "expected_hash"],
+    transforms={"expected_hash": lambda v: v is not None},
+    write_class=True,
+    arg_char_caps={"path": MAX_PATH_CHARS, "id": TASK_ID_ARG_MAX_CHARS},
+)
+async def update_task_impl(
+    path: str,
+    id: str,
+    due: str | None = None,
+    scheduled: str | None = None,
+    start: str | None = None,
+    priority: str | None = None,
+    add_tags: list[str] | None = None,
+    remove_tags: list[str] | None = None,
+    recurrence: str | None = None,
+    status: str | None = None,
+    text: str | None = None,
+    append_context: str | None = None,
+    clear: list[str] | None = None,
+    dry_run: bool = False,
+    expected_hash: str | None = None,
+) -> str:
+    """Change fields, status, description or context of one task; never
+    complete it (#428 D4/D6/D8). See `server.update_task`. The usage row
+    records the NAMES of the fields set, never their text (D17)."""
+    tool = "update_task"
+    if err := _require_write():
+        return err
+    if err := _task_id_error(tool, id, expected_hash, path):
+        return err
+    if status == "done":
+        return _task_refusal(
+            f"{tool}: status=\"done\" is not an update: use complete_task, which "
+            "also writes a recurring task's next occurrence. Nothing was written.",
+            "invalid_argument", path)
+    if status is not None and status not in _TASK_STATUSES_WRITABLE:
+        return _task_refusal(
+            f"{tool}: status must be open, in_progress or cancelled. Nothing was written.",
+            "invalid_argument", path)
+    if clear is not None and (not isinstance(clear, list)
+                              or any(c not in _TASK_CLEARABLE for c in clear)):
+        return _task_refusal(
+            f"{tool}: clear accepts a list drawn from {', '.join(_TASK_CLEARABLE)}. "
+            "Nothing was written.", "invalid_argument", path)
+    cleared = frozenset(clear or ())
+    supplied = {"due": due, "scheduled": scheduled, "start": start,
+                "priority": priority, "recurrence": recurrence}
+    for name, value in supplied.items():
+        if value is not None and name in cleared:
+            return _task_refusal(
+                f"{tool}: {name} is both set and cleared. Nothing was written.",
+                "invalid_argument", path)
+    if err := _task_priority_error(tool, priority, path):
+        return err
+    added, err = _task_tags_error(tool, "add_tags", add_tags, path)
+    if err:
+        return err
+    removed, err = _task_tags_error(tool, "remove_tags", remove_tags, path)
+    if err:
+        return err
+    if err := _task_recurrence_error(tool, recurrence, path):
+        return err
+    if err := _task_text_error(tool, "text", text, path):
+        return err
+    if err := _task_text_error(tool, "append_context", append_context, path):
+        return err
+    fields_set = sorted(
+        [n for n, v in supplied.items() if v is not None]
+        + (["text"] if text is not None else [])
+        + (["add_tags"] if added else []) + (["remove_tags"] if removed else [])
+        + (["append_context"] if append_context is not None else [])
+    )
+    if not (fields_set or cleared or status is not None):
+        return _task_refusal(
+            f"{tool}: name at least one change (a date, priority, tags, recurrence, "
+            "status, text, append_context or clear). Nothing was written.",
+            "invalid_argument", path)
+    timing.record("fields", fields_set)
+
+    uid = current_user_id.get()
+    effective = await _effective_task_settings(uid)
+    dates = _TaskDates(tool, path, effective, _task_clock())
+    resolved = {}
+    for name in ("due", "scheduled", "start"):
+        resolved[name], err = dates.resolve(name, supplied[name])
+        if err:
+            return err
+    if status == "cancelled" and effective.set_cancelled_date:
+        dates.used_today = True  # ❌ today
+    args = task_write.UpdateArgs(
+        id=id, hash_supplied=expected_hash is not None,
+        due=resolved["due"], scheduled=resolved["scheduled"], start=resolved["start"],
+        priority=priority, add_tags=added, remove_tags=removed, recurrence=recurrence,
+        status=status, text=text, append_context=append_context, clear=cleared,
+    )
+    today = dates.today
+
+    def describe(plan, rel, _extra, dry_run):
+        changed = ", ".join(plan.fields_changed) or "none"
+        target = _target_lines(plan)
+        nl = _plan_line(plan, "target")
+        if nl is not None and (note := _task_rule_note(plan, nl.line, effective)):
+            target.insert(1, note)
+        verb = "Would update" if dry_run else "Updated"
+        lines = [f"{verb} task in `{_escape_task_path(rel)}` — fields changed: {changed}",
+                 *target, *_context_lines(plan)]
+        if (dl := dates.line()) is not None:
+            lines.append(dl)
+        return lines
+
+    return await _run_task_write(
+        tool=tool, path=path, expected_hash=expected_hash, dry_run=dry_run,
+        plan_fn=lambda body: task_write.plan_update(body, args, effective, today),
+        describe=describe,
+    )
+
+
+@_tracked(
+    "add_task",
+    ["path", "section", "dry_run", "allow_duplicate"],
+    write_class=True,
+    arg_char_caps={"path": MAX_PATH_CHARS},
+)
+async def add_task_impl(
+    path: str,
+    text: str,
+    section: str | None = None,
+    due: str | None = None,
+    scheduled: str | None = None,
+    start: str | None = None,
+    priority: str | None = None,
+    tags: list[str] | None = None,
+    recurrence: str | None = None,
+    context: str | None = None,
+    allow_duplicate: bool = False,
+    dry_run: bool = False,
+    expected_hash: str | None = None,
+) -> str:
+    """Insert one task line into an existing note (#428 D8/D9). See
+    `server.add_task`. Never logs `text` or `context` (D17)."""
+    tool = "add_task"
+    if err := _require_write():
+        return err
+    if err := _task_text_error(tool, "text", text, path):
+        return err
+    if err := _task_text_error(tool, "context", context, path):
+        return err
+    if err := _task_priority_error(tool, priority, path):
+        return err
+    tag_list, err = _task_tags_error(tool, "tags", tags, path)
+    if err:
+        return err
+    if err := _task_recurrence_error(tool, recurrence, path):
+        return err
+    uid = current_user_id.get()
+    effective = await _effective_task_settings(uid)
+    dates = _TaskDates(tool, path, effective, _task_clock())
+    resolved = {}
+    for name, value in (("due", due), ("scheduled", scheduled), ("start", start)):
+        resolved[name], err = dates.resolve(name, value)
+        if err:
+            return err
+    if effective.set_created_date:
+        dates.used_today = True  # ➕ today
+    args = task_write.AddArgs(
+        text=text, section=section, due=resolved["due"], scheduled=resolved["scheduled"],
+        start=resolved["start"], priority=priority, tags=tag_list, recurrence=recurrence,
+        context=context, allow_duplicate=bool(allow_duplicate),
+    )
+    today = dates.today
+
+    async def scan(plan, rel):
+        """D9 (b): the index side, owner- and default-scope-scoped; the target
+        note itself was checked against its current bytes by the planner."""
+        async with async_session() as session:
+            # `extra_norms` (#434 D7) only under a `filter` rule, so every other
+            # call is the #428 call exactly.
+            extra = {"extra_norms": plan.dup_norms} if plan.dup_norms else {}
+            exact, similar, stopped = await task_write.duplicate_scan(
+                session, uid, effective, plan.norm or "", plan.terms, exclude_path=rel,
+                **extra)
+        if exact and not allow_duplicate:
+            return _task_refusal(
+                f"{tool}: `{_escape_task_path(rel)}`: an open task with the same description already "
+                "exists; pass allow_duplicate=true to add it anyway. Nothing was "
+                "written.\n" + "\n".join(_task_ref_line(m, with_path=True) for m in exact),
+                "duplicate_task", rel)
+        timing.record("similar_count", len(similar))
+        return similar, stopped
+
+    def describe(plan, rel, extra, dry_run):
+        similar, stopped = extra if extra is not None else ((), False)
+        verb = "Would add" if dry_run else "Added"
+        lines = [f"{verb} task to `{_escape_task_path(rel)}`"]
+        nl = _plan_line(plan, "task")
+        if nl is not None:
+            lines.append(f"line {nl.line}: {_one_line(nl.text)}")
+            if plan.filter_added:
+                lines.append(f"global filter added: {task_rule.quote(plan.filter_added)}")
+            if note := _task_rule_note(plan, nl.line, effective):
+                lines.append(note)
+        lines.append(f"id: {plan.new_ids.get('task') or 'none'}")
+        lines.extend(_context_lines(plan))
+        if similar:
+            lines.append("similar open tasks:")
+            lines.extend(_task_ref_line(s, with_path=True) for s in similar)
+        else:
+            lines.append("similar open tasks: none")
+        if stopped:
+            lines.append(f"similar-task scan stopped at {TASK_SIMILAR_SCAN_MAX} candidates")
+        if (dl := dates.line()) is not None:
+            lines.append(dl)
+        return lines
+
+    return await _run_task_write(
+        tool=tool, path=path, expected_hash=expected_hash, dry_run=dry_run,
+        plan_fn=lambda body: task_write.plan_add(body, args, effective, today),
+        describe=describe, after_plan=scan,
+    )
+
+
+# ── move_task (#430, design D1–D18) ─────────────────────────────────────────
+#
+# A two-note write, destination first (D10). Phase 1 reads both notes through
+# their anchored descriptors, plans and verifies both (off the loop) and
+# publishes the destination insert, retried from the read on an in-call
+# conflict when `to_expected_hash` is absent (row 4). The destination is then
+# refreshed and its event recorded. Phase 2 publishes the source removal in
+# ONE confirmed publication whose synchronous callback first re-reads the
+# destination and requires the moved lines still at their position (6(b)) —
+# no `await` between that check and the source write — and on an in-call
+# conflict without `expected_hash` re-locates the block (rows 9–12). Every
+# stop after the destination publication is `task_move_incomplete`, a partial
+# outcome that states only what this call verified (D11). A move within one
+# note is the ordinary single-note envelope (`_run_task_write`) around
+# `plan_move_within` (D13).
+
+
+class _DestinationCheckFailed(Exception):
+    """D10 6(b) failed inside the source publication's callback, before the
+    source write: nothing was written to the source. ``state`` is
+    ``changed`` or ``unverified``."""
+
+    def __init__(self, state: str, detail: str | None = None):
+        super().__init__(state)
+        self.state = state
+        self.detail = detail
+
+
+def _move_error_text(exc: BaseException) -> str:
+    code = getattr(exc, "errno", None)
+    label = errno.errorcode.get(code) if isinstance(code, int) else None
+    name = type(exc).__name__ + (f" {label}" if label else "")
+    return _task_quote(f"{name}: {exc}", 160)
+
+
+def _destination_presence(target, k: int, moved, cap_bytes: int) -> tuple[str, str | None]:
+    """D10 6(b), synchronous: ``holds``, ``changed`` (read, or no file at the
+    name, and the lines are absent or different at line ``k``) or
+    ``unverified`` (the read itself failed: no claim about the contents)."""
+    try:
+        data = read_bytes_at(target, max_bytes=cap_bytes, label=target.rel)
+    except FileNotFoundError:
+        return "changed", None
+    except Exception as exc:  # noqa: BLE001 - EACCES, ELOOP, not regular, over the cap
+        return "unverified", _move_error_text(exc)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        # Read, but not text this server can compare: nothing is claimed
+        # about where the moved lines are (implementation review r1).
+        return "unverified", "its bytes are not valid UTF-8"
+    # The moved lines at their position AND still the moved task under the
+    # pass's own extraction (review r2: an unclosed fence opened above them
+    # keeps the bytes but hides the task).
+    if task_write.destination_still_holds_task(text, k, moved):
+        return "holds", None
+    if task_write.destination_still_holds(text, k, moved.lines):
+        # The bytes are in place but no longer read as the task (review r3).
+        return "not_a_task", None
+    return "changed", None
+
+
+def _move_arg(value: str) -> str:
+    """A string argument of a `complete with:` call: ASCII-only JSON, so no
+    path character can break the line or the call."""
+    return json.dumps(value, ensure_ascii=True)
+
+
+def _move_call(path: str, task_id: str, to_path: str, *, resume: bool = False,
+               allow_duplicate: bool = False, expected_hash: str | None = None) -> str:
+    parts = [f"path={_move_arg(path)}", f"id={task_id if task_id.startswith('<') else _move_arg(task_id)}",
+             f"to_path={_move_arg(to_path)}"]
+    if allow_duplicate:
+        parts.append("allow_duplicate=true")
+    if resume:
+        parts.append("resume=true")
+    if expected_hash is not None:
+        parts.append(f"expected_hash={expected_hash if expected_hash.startswith('<') else _move_arg(expected_hash)}")
+    return "move_task(" + ", ".join(parts) + ")"
+
+
+def _fresh_source_hash(src_rel: str) -> str:
+    return f"<the content_hash that read_note(path={_move_arg(src_rel)}) returns>"
+
+
+def _completing_call(src_rel: str, task_id: str, dst_rel: str, *, resume: bool = False,
+                     allow_duplicate: bool = False) -> str:
+    """The ONE renderer of every `complete with:` call (implementation
+    review r1, r2). No completing call ever carries the original call's
+    `expected_hash` (a concurrent source edit makes it stale). The id it
+    names decides the hash: a concrete bare id needs none; a concrete
+    suffixed id, or the `<key>.<i>of<n>` placeholder, needs the source's
+    fresh `content_hash`, named as the value a `read_note` of the source
+    returns; a placeholder id the caller will take from a current listing
+    (`<its new id>`, `<its current id>`) may be suffixed, so the call says to
+    add that hash when it is."""
+    parsed = task_line.parse_id(task_id)
+    fresh = _fresh_source_hash(src_rel)
+    if parsed is not None:
+        return _move_call(src_rel, task_id, dst_rel, resume=resume, allow_duplicate=allow_duplicate,
+                          expected_hash=fresh if parsed.suffixed else None)
+    if ".<i>of<n>" in task_id:
+        return _move_call(src_rel, task_id, dst_rel, resume=resume, allow_duplicate=allow_duplicate,
+                          expected_hash=fresh)
+    return (_move_call(src_rel, task_id, dst_rel, resume=resume, allow_duplicate=allow_duplicate)
+            + f" (adding expected_hash={fresh} if that id carries a .<i>of<n> suffix)")
+
+
+def _index_line(label: str, refresh) -> str:
+    if refresh is None:
+        return f"index ({label}): unchanged"
+    return f"index ({label}): " + refresh.line[len("index: "):]
+
+
+def _move_incomplete(
+    *, reason: str, src_rel: str, dst_rel: str, task_id: str, dest_line: int,
+    dest_id: str | None, expected_hash: str | None, to_hash_supplied: bool,
+    dest_published: bool, dest_hash: str | None, dest_refresh, detail: str | None = None,
+    current_id: str | None = None, unverified_folder: str | None = None,
+) -> BodyOutcome:
+    """D11: `task_move_incomplete`, rendered partial. Each line states only
+    what this call verified. A changed folder invalidates path-based recovery."""
+    P, D = _escape_task_path(src_rel), _escape_task_path(dst_rel)
+    J = dest_id or "none"
+    # Every sentence below states only what this call verified (review r4).
+    if dest_published:
+        holds = (f"holds the task at line {dest_line}, id {J} (re-checked before the source "
+                 "write)")
+        written = (f"this call wrote the task at line {dest_line}, id {J}; it was not re-checked "
+                   "after that")
+    else:
+        holds = (f"held the task at line {dest_line}, id {J} (re-checked before the source "
+                 "write)")
+        written = f"held the task at line {dest_line}, id {J} when this call read it"
+    unchanged = "this call did not change it"
+    plain = _completing_call(src_rel, task_id, dst_rel)
+    resume = _completing_call(src_rel, task_id, dst_rel, resume=True)
+    edited = _completing_call(src_rel, "<its new id>", dst_rel, allow_duplicate=True)
+    if unverified_folder is not None:
+        # The old path may already name a byte-identical replacement.
+        dest = f"this call wrote the task at line {dest_line}, id {J} in the original folder"
+        if reason == "destination_unverified":
+            dest += ". Its current location is unverified"
+        else:
+            dest += " (re-checked before the source write)"
+        src = "this call did not remove the task"
+        complete = (f"stop and report. Could not confirm the original folder for "
+                    f"`{_escape_task_path(unverified_folder)}`. Locate both original notes "
+                    "before deciding how to recover.")
+    elif reason == "concurrent_write":
+        dest = holds
+        src = ("another writer changed it during this call; this call did not remove the "
+               "task; re-read it to choose the completing call")
+        complete = (
+            f"read_note(path={_move_arg(src_rel)}), then: if id {task_id} still resolves to a "
+            "block byte-identical to the moved one, "
+            + resume
+            + "; if the key resolves once with a different block, "
+            + _completing_call(src_rel, "<its current id>", dst_rel, allow_duplicate=True)
+            + "; if it is absent, nothing (it was removed or moved), or if its text was "
+            f"edited, list_tasks(path={_move_arg(src_rel)}) for its new id and {edited}"
+        )
+    elif reason == "source_missing":
+        dest = holds
+        src = (f"a re-read during this call found no task with id {task_id}; this call did not "
+               "change it")
+        complete = (f"nothing, if it was removed or moved elsewhere; if its text was edited, "
+                    f"list_tasks(path={_move_arg(src_rel)}) gives its new id and {edited} "
+                    "moves the edited copy beside the earlier one")
+    elif reason == "source_changed":
+        dest = holds
+        src = (f"a re-read during this call found the task's text once with a different block, "
+               f"id {current_id}; this call did not remove it, so that version is kept")
+        complete = _completing_call(src_rel, current_id or "<its current id>", dst_rel,
+                                    allow_duplicate=True)
+    elif reason == "source_ambiguous":
+        dest = holds
+        src = ("a re-read during this call found several tasks with this text; this call "
+               "removed none")
+        complete = (f"read_note(path={_move_arg(src_rel)}), then "
+                    + _completing_call(src_rel, "<key>.<i>of<n>", dst_rel, resume=True)
+                    + " naming the copy to remove")
+    elif reason == "destination_changed":
+        when = "this call wrote it" if dest_published else "this call read it"
+        dest = (f"did not hold the moved lines at line {dest_line} when re-read before the "
+                f"source write (the note changed, or was gone, after {when})")
+        src = unchanged
+        complete = (f"{plain}; if that is refused duplicate_task because the copy is still "
+                    f"elsewhere in `{D}`, {resume}")
+    elif reason == "destination_not_a_task":
+        dest = (f"held the moved lines at line {dest_line} when re-read before the source "
+                "write, but they no longer read as a task there (for example, they are inside "
+                "an unclosed code fence)")
+        src = unchanged
+        complete = (f"repair `{D}` so the lines read as a task again (for example, close the "
+                    f"fence), then {resume}; or, after read_note(path={_move_arg(src_rel)}) "
+                    f"confirms the source still holds the task, remove the copy in `{D}` by hand "
+                    "with edit_note")
+    elif reason == "destination_unverified":
+        dest = (f"could not be read to check that it still holds the moved lines ({detail}); "
+                "its contents are unverified")
+        src = unchanged
+        complete = (f"once `{D}` is readable, read_note(path={_move_arg(dst_rel)}): if it holds "
+                    f"exactly one byte-identical copy, {resume}; otherwise {plain} (a "
+                    f"duplicate_task refusal then names any copy elsewhere in `{D}`)")
+    elif reason == "permissions_not_applied":
+        dest = holds
+        src = (f"this call did not change it: its file permissions could not be applied "
+               f"({detail}), so nothing was published")
+        complete = f"{resume} once the permission problem is fixed"
+    elif reason == "io_failure":
+        dest = holds
+        src = "unknown: the removal failed part-way; read the note"
+        complete = (f"read_note(path={_move_arg(src_rel)}); if it still holds the task, "
+                    + resume
+                    + "; otherwise the move is complete")
+    else:  # the three confirmation markers: refused before the presence check
+        dest = written
+        src = unchanged
+        complete = f"{resume} once the vault assignment is restored"
+    if to_hash_supplied and dest_published and unverified_folder is None:
+        complete += (" (omit to_expected_hash, or pass the destination's fresh content_hash: "
+                     "the one this call sent is stale)")
+    lines = [
+        f"move_task: the move of task {task_id} from `{P}` to `{D}` did not complete ({reason}).",
+        f"destination: {dest}",
+        f"source: {src}",
+        f"complete with: {complete}",
+    ]
+    if dest_published and dest_hash is not None:
+        label = "destination content_hash" if unverified_folder is None else "destination content_hash at insertion"
+        lines.append(f"{label}: {dest_hash}")
+    lines.append(_index_line("destination", dest_refresh))
+    timing.record("move_outcome", f"incomplete:{reason}")
+    return BodyOutcome(
+        "\n".join(lines),
+        refusals.Refusal(
+            code=refusals.TASK_MOVE_INCOMPLETE,
+            path=_precondition_path(src_rel),
+            destination_path=_precondition_path(dst_rel),
+            source_id=task_id,
+            destination_id=(None if reason in ("destination_changed", "destination_unverified",
+                                               "destination_not_a_task")
+                            else dest_id),
+            reason=reason,
+        ),
+        disposition="partial",
+    )
+
+
+def _move_read(tool: str, target, path: str, expected_hash: str | None, cap_name: str, cap_bytes: int,
+               *, hash_argument: str = "expected_hash"):
+    """One note's read and precondition ladder, exactly as `_run_task_write`
+    runs them (D12: a bare id satisfies required mode for the source, and the
+    destination is exempt; a supplied hash is still compared)."""
+    try:
+        data = read_bytes_at(target, max_bytes=cap_bytes, label=path)
+    except ValueError as e:
+        if err := _precondition_error(
+            tool, path, None, expected_hash, cap_name=cap_name,
+            cap_bytes=cap_bytes, over_cap=True, enforceable=False,
+        ):
+            return err
+        return _body_refusal(f"Failed to read {path}: {e}", "size_limit")
+    except Exception as e:  # noqa: BLE001 - ELOOP and friends: a refusal
+        return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
+    if err := _precondition_error(
+        tool, path, data, expected_hash, cap_name=cap_name, cap_bytes=cap_bytes, enforceable=False,
+        hash_argument=hash_argument,
+    ):
+        return err
+    try:
+        return data, data.decode("utf-8")
+    except Exception as e:  # noqa: BLE001
+        return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
+
+
+def _move_planner_refusal(tool: str, src_rel: str, dst_rel: str, r) -> BodyOutcome:
+    rel = dst_rel if r.note == "destination" else src_rel
+    if r.matches:
+        r = dataclasses.replace(r, matches=tuple(dataclasses.replace(m, path=rel) for m in r.matches))
+    return _task_write_refusal(tool, rel, r)
+
+
+def _in_excluded_folder(path: str, effective) -> bool:
+    """D16: the `folder_prefix_clause` semantics (a plain prefix match)."""
+    return any(path.startswith(f) for f in (getattr(effective, "excluded_folders", ()) or ()))
+
+
+_EXCLUDED_SCOPE_NOTE = (
+    "note: the destination is in a folder your default task scope excludes, so default "
+    'listings will not show this task; list_tasks(scope="all") will.'
+)
+
+
+def _moved_summary(lines_n: int, tasks_n: int, moved_ids) -> list[str]:
+    subs = tasks_n - 1
+    out = [f"moved: {lines_n} line{'s' if lines_n != 1 else ''}, {tasks_n} task"
+           f"{'s' if tasks_n != 1 else ''}" + (f" ({subs} sub-task{'s' if subs != 1 else ''})" if subs else "")]
+    for line, sid in list(moved_ids[1:])[:10]:
+        out.append(f"sub-task line {line}: id {sid or 'none'}")
+    if subs > 10:
+        out.append(f"+{subs - 10} more sub-tasks")
+    return out
+
+
+def _removed_line(removed) -> str:
+    t, e = removed
+    return f"source: removed line {t + 1}" if e - t == 1 else f"source: removed lines {t + 1}–{e}"
+
+
+def _block_ids_line(block_ids, src_rel: str) -> str | None:
+    if not block_ids:
+        return None
+    shown = ", ".join("^" + b for b in block_ids)
+    return f"block ids moved: {shown} (links to `{_escape_task_path(src_rel)}`#^{block_ids[0]} no longer resolve)"
+
+
+@_tracked(
+    "move_task",
+    ["path", "id", "to_path", "to_section", "dry_run", "allow_duplicate", "resume",
+     "expected_hash", "to_expected_hash"],
+    transforms={"expected_hash": lambda v: v is not None,
+                "to_expected_hash": lambda v: v is not None},
+    write_class=True,
+    arg_char_caps={"path": MAX_PATH_CHARS, "to_path": MAX_PATH_CHARS, "id": TASK_ID_ARG_MAX_CHARS},
+)
+async def move_task_impl(
+    path: str,
+    id: str,
+    to_path: str,
+    to_section: str | None = None,
+    allow_duplicate: bool = False,
+    resume: bool = False,
+    dry_run: bool = False,
+    expected_hash: str | None = None,
+    to_expected_hash: str | None = None,
+) -> str:
+    """Move one top-level task, with its whole continuation block, to another
+    note or another place in its note (#430). See `server.move_task`. The
+    usage row records the arguments' presence and the outcome, never task
+    text (D15)."""
+    tool = "move_task"
+    if err := _require_write():
+        return err
+    if err := _task_id_error(tool, id, expected_hash, path):
+        return err
+    if resume and allow_duplicate:
+        return _task_refusal(
+            f"{tool}: resume=true (insert nothing, remove the source copy) and "
+            "allow_duplicate=true (insert a further copy) cannot be combined. Nothing was written.",
+            "invalid_argument", path)
+    if resume and to_section is not None:
+        return _task_refusal(
+            f"{tool}: resume=true inserts nothing, so to_section cannot be given with it. "
+            "Nothing was written.", "invalid_argument", path)
+    if err := _precondition_syntax_error(tool, expected_hash, path=path):
+        return err
+    if err := _precondition_syntax_error(tool, to_expected_hash, path=to_path):
+        return err.with_prose(err.prose.replace(f"{tool}: expected_hash", f"{tool}: to_expected_hash", 1))
+    uid = current_user_id.get()
+    effective = await _effective_task_settings(uid)
+    args = task_write.MoveArgs(
+        id=id, hash_supplied=expected_hash is not None, to_section=to_section,
+        allow_duplicate=bool(allow_duplicate), resume=bool(resume),
+    )
+    try:
+        src = open_mutable(path, user_id=uid)
+    except ValueError as e:
+        return _body_refusal(str(e), "validation_failed")
+    with src:
+        if err := _leaf_state_error(
+            src, path,
+            missing=f"Note not found: `{_escape_task_path(path)}`. Nothing was written.",
+        ):
+            return err
+        try:
+            dst = open_mutable(to_path, user_id=uid)
+        except ValueError as e:
+            return _body_refusal(str(e), "validation_failed")
+        with dst:
+            if err := _leaf_state_error(
+                dst, to_path,
+                missing=f"Note not found: `{_escape_task_path(to_path)}`. {tool} never creates a "
+                "note; use create_note to create it. Nothing was written.",
+            ):
+                return err
+            same = src.rel == dst.rel
+            if not same:
+                a, b = src.lstat(), dst.lstat()
+                if a is not None and b is not None and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+                    return _task_refusal(
+                        f"{tool}: `path` and `to_path` name the same file through two different "
+                        "paths (a hard link or an aliased folder), so it cannot be moved as if "
+                        "it were two notes. Nothing was written.", "invalid_argument", path)
+                return await _move_between(
+                    tool=tool, uid=uid, src=src, dst=dst, path=path, to_path=to_path, task_id=id,
+                    args=args, effective=effective, dry_run=dry_run,
+                    expected_hash=expected_hash, to_expected_hash=to_expected_hash,
+                )
+            return await _move_within(
+                tool=tool, src=src, path=path, to_path=to_path, args=args, effective=effective,
+                dry_run=dry_run, expected_hash=expected_hash, to_expected_hash=to_expected_hash,
+            )
+
+
+async def _move_within(*, tool, src, path, to_path, args, effective, dry_run,
+                       expected_hash, to_expected_hash):
+    # D13: the same note.
+    if args.resume:
+        return _task_refusal(
+            f"{tool}: `path` and `to_path` name the same note, and a move within one note has "
+            "no partial outcome to resume. Nothing was written.", "invalid_argument", path)
+    if to_expected_hash is not None and to_expected_hash != expected_hash:
+        return _task_refusal(
+            f"{tool}: `path` and `to_path` name the same note, so to_expected_hash must be "
+            "omitted or equal to expected_hash. Nothing was written.", "invalid_argument", path)
+
+    def describe(plan, rel, _extra, dry_run):
+        verb = "Would move" if dry_run else "Moved"
+        k, task_id_new = plan.moved_ids[0] if plan.moved_ids else (None, None)
+        lines = [f"{verb} task within `{_escape_task_path(rel)}`"]
+        if k is not None:
+            nl = _plan_line(plan, "task")
+            lines.append(f"line {k}: {_one_line(nl.text if nl is not None else '')}")
+            if note := _task_rule_note(plan, k, effective):
+                lines.append(note)
+        lines.append(f"id: {task_id_new or 'none'}")
+        t, e = plan.removed
+        lines.extend(_moved_summary(e - t, len(plan.moved_ids), plan.moved_ids))
+        if plan.renumbered:
+            lines.append("ids renumbered: tasks sharing a moved key now carry new .<i>of<n> "
+                         f"suffixes in `{_escape_task_path(rel)}`")
+        if not dry_run:
+            timing.record("move_outcome", "moved_within")
+        return lines
+
+    out = await _run_task_write(
+        tool=tool, path=path, expected_hash=expected_hash, dry_run=dry_run,
+        plan_fn=lambda text: task_write.plan_move_within(text, args, effective),
+        describe=describe, within_move=(src, to_path),
+    )
+    if not isinstance(out, BodyOutcome) and out.startswith("No changes for "):
+        timing.record("move_outcome", "no_change")
+    return out
+
+
+async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, effective, dry_run,
+                        expected_hash, to_expected_hash):
+    """D10 for two notes. Both targets are open and anchored."""
+    src_rel, dst_rel = src.rel, dst.rel
+    cap_name, cap_bytes = _note_precondition_cap()
+    p1 = p2 = 1
+    plan = None
+    for attempt in range(1, TASK_WRITE_MAX_ATTEMPTS + 1):
+        p1 = attempt
+        got = _move_read(tool, src, path, expected_hash, cap_name, cap_bytes)
+        if isinstance(got, str):
+            return got
+        src_bytes, src_text = got
+        got = _move_read(tool, dst, to_path, to_expected_hash, cap_name, cap_bytes,
+                         hash_argument="to_expected_hash")
+        if isinstance(got, str):
+            return got
+        dst_bytes, dst_text = got
+        plan = await asyncio.to_thread(task_write.plan_move, src_text, dst_text, args, effective)
+        if isinstance(plan, task_write.TaskWriteRefusal):
+            return _move_planner_refusal(tool, src_rel, dst_rel, plan)
+        if plan.insert is not None and (err := _note_size_error(plan.insert.new_text)):
+            return err
+        if err := _note_size_error(plan.removal.new_text):
+            return err
+        if dry_run:
+            timing.record("task_refresh", "skipped")
+            timing.record("task_refresh_to", "skipped")
+            return _move_dry_run(plan, src_rel, dst_rel, src_text, dst_text, effective)
+        if plan.insert is None:
+            break  # resume: the destination already holds the block (D9)
+        new_d = plan.insert.new_text
+
+        def publish_destination(c):
+            _check_task_parent(src, path)
+            _check_task_parent(dst, to_path)
+            return write_file_at(dst, new_d, expected=dst_bytes, confirmation=c)
+
+        try:
+            err, _ = await _confirmed_publication(uid, publish_destination)
+            if err:
+                return err
+        except _TaskParentChanged as exc:
+            return exc.refusal()
+        except vault_fs.PermissionsNotApplied as e:
+            # Row 6a: raised before anything was published.
+            return _body_refusal(
+                f"Failed to write {to_path}: {e}. Neither note was changed.", "io_failure")
+        except (ValueError, RuntimeError, vault_fs.VaultFSError) as e:
+            if _is_in_call_conflict(e):
+                if to_expected_hash is None and attempt < TASK_WRITE_MAX_ATTEMPTS:
+                    continue
+                if to_expected_hash is None:
+                    timing.record("task_write_attempts", f"{attempt}/0")
+                    return _concurrent_write_refusal(
+                        f"{e} — {attempt} attempts, each re-reading both notes, met a concurrent "
+                        "change to the destination. Nothing was written; call again.", to_path)
+                return _concurrent_write_refusal(str(e), to_path)
+            return _body_refusal(str(e), "validation_failed")
+        except OSError as e:
+            # Row 6: the rename may or may not have happened.
+            timing.record("move_outcome", "uncertain")
+            P, D = _escape_task_path(src_rel), _escape_task_path(dst_rel)
+            return BodyOutcome(
+                f"{tool}: the write of `{D}` failed part-way ({_move_error_text(e)}), so it may "
+                f"or may not hold the task. This call did not change `{P}`.\n"
+                f"complete with: read_note(path={_move_arg(dst_rel)}); if it holds the moved "
+                f"lines, {_completing_call(src_rel, task_id, dst_rel, resume=True)}, "
+                f"otherwise {_completing_call(src_rel, task_id, dst_rel)}",
+                refusals.Refusal(code="publication_uncertain", path=_precondition_path(dst_rel)),
+                disposition="partial",
+            )
+        break
+    else:  # pragma: no cover - every attempt returns, continues or breaks
+        raise AssertionError("unreachable")
+
+    dest_line, n = plan.dest_lines
+    dest_id = plan.dest_ids[0][1] if plan.dest_ids else None
+    dest_published = plan.insert is not None
+    dest_refresh = None
+    dest_hash = None
+    if dest_published:
+        new_d_bytes = plan.insert.new_text.encode("utf-8")
+        dest_hash = content_hash_for_bytes(new_d_bytes)
+        # D10 steps 4–5, before the source removal is attempted.
+        dest_refresh = await _refresh_task_rows(uid, dst, new_d_bytes)
+        timing.record("task_refresh_to", dest_refresh.usage)
+        await _record_note_events(uid, [_content_event("modified", dst_rel, new_d_bytes)])
+    else:
+        timing.record("task_refresh_to", "skipped")
+
+    def incomplete(reason: str, **kw) -> BodyOutcome:
+        if p1 > 1 or p2 > 1:
+            timing.record("task_write_attempts", f"{p1}/{p2}")
+        timing.record("task_refresh", "skipped")
+        return _move_incomplete(
+            reason=reason, src_rel=src_rel, dst_rel=dst_rel, task_id=task_id,
+            dest_line=dest_line, dest_id=dest_id, expected_hash=expected_hash,
+            to_hash_supplied=to_expected_hash is not None, dest_published=dest_published,
+            dest_hash=dest_hash, dest_refresh=dest_refresh, **kw,
+        )
+
+    removal = plan.removal
+    moved = plan.moved
+    for attempt in range(1, TASK_WRITE_MAX_ATTEMPTS + 1):
+        p2 = attempt
+
+        def publish_source(c, r=removal, o=src_bytes):
+            # D10 6(b) then 6(c), synchronously: no suspension point between
+            # the presence check and the source write.
+            _check_task_parent(dst, to_path)
+            state, detail = _destination_presence(dst, dest_line, moved, cap_bytes)
+            if state != "holds":
+                raise _DestinationCheckFailed(state, detail)
+            _check_task_parent(src, path)
+            return write_file_at(src, r.new_text, expected=o, confirmation=c)
+
+        try:
+            err, _ = await _confirmed_publication(uid, publish_source)
+        except _TaskParentChanged as exc:
+            if not dest_published:
+                return exc.refusal()
+            reason = "destination_unverified" if exc.path == to_path else "concurrent_write"
+            return incomplete(reason, unverified_folder=exc.path)
+        except _DestinationCheckFailed as exc:
+            reason = {"changed": "destination_changed",
+                      "not_a_task": "destination_not_a_task"}.get(exc.state, "destination_unverified")
+            return incomplete(reason, detail=exc.detail)
+        except VaultConfirmationUnavailable:
+            return incomplete(_CONFIRMATION_UNAVAILABLE_MARKER)
+        except UnconfirmedPublication:
+            raise
+        except vault_fs.PermissionsNotApplied as exc:
+            # Row 14a: nothing was published; not retried.
+            label = errno.errorcode.get(exc.code, str(exc.code))
+            return incomplete("permissions_not_applied", detail=f"{exc.step}: {label}")
+        except (ValueError, RuntimeError, vault_fs.VaultFSError) as exc:
+            if not _is_in_call_conflict(exc):
+                return incomplete("io_failure")
+            if expected_hash is not None or attempt >= TASK_WRITE_MAX_ATTEMPTS:
+                return incomplete("concurrent_write")
+            # Rows 9–12: re-read and re-locate; nothing from the first read is trusted.
+            try:
+                fresh = read_bytes_at(src, max_bytes=cap_bytes, label=path)
+            except FileNotFoundError:
+                return incomplete("source_missing")
+            except Exception:  # noqa: BLE001
+                return incomplete("concurrent_write")
+            try:
+                fresh_text = fresh.decode("utf-8")
+            except UnicodeDecodeError:
+                return incomplete("concurrent_write")
+            again = await asyncio.to_thread(task_write.plan_relocated_removal, fresh_text, moved)
+            if isinstance(again, task_write.TaskWriteRefusal):
+                if again.code == refusals.TASK_MOVE_INCOMPLETE and isinstance(again.detail, tuple):
+                    return incomplete(again.detail[0], current_id=again.detail[1])
+                return incomplete("concurrent_write")
+            removal, src_bytes = again, fresh
+            continue
+        except OSError:
+            return incomplete("io_failure")
+        if err:
+            return incomplete(err.marker)
+        break
+
+    if p1 > 1 or p2 > 1:
+        timing.record("task_write_attempts", f"{p1}/{p2}")
+    new_s_bytes = removal.new_text.encode("utf-8")
+    src_refresh = await _refresh_task_rows(uid, src, new_s_bytes)
+    timing.record("task_refresh", src_refresh.usage)
+    await _record_note_events(uid, [_content_event("modified", src_rel, new_s_bytes)])
+    timing.record("move_outcome", "moved" if dest_published else "resumed")
+    lines = _move_lines(plan, removal, src_rel, dst_rel, dst_text, effective, dry_run=False)
+    if dest_published:
+        lines.append(f"destination content_hash: {dest_hash}")
+    lines.append(f"source content_hash: {content_hash_for_bytes(new_s_bytes)}")
+    lines.append(_index_line("destination", dest_refresh))
+    lines.append(_index_line("source", src_refresh))
+    return "\n".join(lines)
+
+
+def _move_lines(plan, removal, src_rel: str, dst_rel: str, dst_text: str, effective, *, dry_run: bool) -> list[str]:
+    """The D18 body shared by the success and the dry run."""
+    P, D = _escape_task_path(src_rel), _escape_task_path(dst_rel)
+    moved = plan.moved
+    k = plan.dest_lines[0]
+    dest_id = (plan.dest_ids[0][1] if plan.dest_ids else None) or "none"
+    if plan.insert is None:
+        if dry_run:
+            lines = [f"Would resume move: the destination already holds this task at line {k}, id "
+                     f"{dest_id}; nothing would be inserted, and the source copy would be removed"]
+        else:
+            lines = [f"Resumed move: the destination already held this task at line {k}, id "
+                     f"{dest_id}; nothing was inserted, and the source copy was removed"]
+        rule_plan = SimpleNamespace(new_text=dst_text)
+    else:
+        verb = "Would move" if dry_run else "Moved"
+        lines = [f"{verb} task from `{P}` to `{D}`", f"line {k}: {_one_line(moved.lines[0])}"]
+        rule_plan = plan.insert
+    if note := _task_rule_note(rule_plan, k, effective):
+        lines.append(note)
+    if plan.insert is not None:
+        lines.append(f"id: {dest_id}")
+        lines.extend(_moved_summary(len(moved.lines), len(moved.tasks), plan.dest_ids))
+    lines.append(_removed_line(removal.removed))
+    renumbered = [f"`{name}`" for name, flag in (
+        (P, removal.renumbered), (D, plan.insert is not None and plan.insert.renumbered)) if flag]
+    if renumbered:
+        lines.append("ids renumbered: tasks sharing a moved key now carry new .<i>of<n> suffixes in "
+                     + " and ".join(renumbered))
+    if plan.insert is not None and (bl := _block_ids_line(moved.block_ids, src_rel)):
+        lines.append(bl)
+    if _in_excluded_folder(dst_rel, effective) and not _in_excluded_folder(src_rel, effective):
+        lines.append(_EXCLUDED_SCOPE_NOTE)
+    return lines
+
+
+def _move_dry_run(plan, src_rel: str, dst_rel: str, src_text: str, dst_text: str, effective) -> str:
+    lines = ["Dry run — nothing was written.",
+             *_move_lines(plan, plan.removal, src_rel, dst_rel, dst_text, effective, dry_run=True)]
+    if plan.insert is not None:
+        lines.append("destination diff:")
+        lines.append(_task_diff(_escape_task_path(dst_rel), dst_text, plan.insert.new_text))
+    lines.append("source diff:")
+    lines.append(_task_diff(_escape_task_path(src_rel), src_text, plan.removal.new_text))
+    return "\n".join(lines)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# get_changes (#351, design D6–D7)
+# ════════════════════════════════════════════════════════════════════════════
+#
+# Reads `note_events` under the total owner mapping, in one
+# `REPEATABLE READ, READ ONLY` snapshot that also yields the scope's
+# `last_seq` and retention watermark: computed from two snapshots, a commit
+# between them could move `next_since` past an event the page never held.
+# Every note- or user-controlled string is a JSON string literal
+# (`change_feed.quote`), so a filename cannot forge a line.
+
+GET_CHANGES_DEFAULT_LIMIT = 50
+
+
+@_tracked(
+    "get_changes",
+    ["since", "folder", "kinds", "by", "limit"],
+    arg_char_caps={"since": change_feed.MAX_BOUND_CHARS, "folder": MAX_PATH_CHARS},
+)
+async def get_changes_impl(
+    since: str,
+    folder: str | None = None,
+    kinds: list[str] | None = None,
+    by: str = "any",
+    limit: int = GET_CHANGES_DEFAULT_LIMIT,
+) -> str:
+    """The caller's change feed after a cursor or a UTC date/datetime."""
+    from sqlalchemy import and_, or_, select
+    from src.models.db import NoteEvent, NoteEventScope
+    from src.services.filters import _escape_like
+
+    try:
+        start = change_feed.parse_since(since)
+    except change_feed.BoundError as e:
+        return _body_refusal(str(e), "invalid_argument")
+    if kinds is not None:
+        unknown = [k for k in kinds if k not in change_feed.NOTE_KINDS]
+        if unknown:
+            return _body_refusal(
+                "get_changes: `kinds` must be a subset of "
+                f"{', '.join(change_feed.NOTE_KINDS)}; got {str(unknown[0])[:32]!r}.",
+                "invalid_argument",
+            )
+    if by not in change_feed.BY_VALUES:
+        return _body_refusal(
+            f"get_changes: `by` must be one of {', '.join(change_feed.BY_VALUES)}; "
+            f"got {str(by)[:32]!r}.",
+            "invalid_argument",
+        )
+    principal = current_principal.get()
+    if by == "me" and principal is None:
+        return _body_refusal(
+            "get_changes: `by=\"me\"` needs a calling credential, and this call "
+            "has none.",
+            "invalid_argument",
+        )
+    limit = _clamp_limit(limit)
+    uid = current_user_id.get()
+    owner = NoteEvent.user_id.is_(None) if uid is None else NoteEvent.user_id == uid
+    scope_owner = (NoteEventScope.user_id.is_(None) if uid is None
+                   else NoteEventScope.user_id == uid)
+
+    note_filter = []
+    if kinds is not None:
+        note_filter.append(NoteEvent.kind.in_(list(kinds)))
+    if folder:
+        pattern = f"{_escape_like(folder)}%"
+        note_filter.append(or_(
+            NoteEvent.path.like(pattern, escape="\\"),
+            NoteEvent.from_path.like(pattern, escape="\\"),
+        ))
+    if by == "agents":
+        note_filter.append(NoteEvent.source == change_feed.SOURCE_MCP)
+    elif by == "human":
+        note_filter.append(NoteEvent.source == change_feed.SOURCE_INDEX)
+    elif by == "me":
+        note_filter.append(and_(
+            NoteEvent.source == change_feed.SOURCE_MCP,
+            NoteEvent.principal_kind == str(principal[0]),
+            NoteEvent.principal_ref == str(principal[1])[:64],
+        ))
+
+    async with async_session() as session:
+        await session.execute(
+            text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        )
+        scope = (await session.execute(
+            select(NoteEventScope.last_seq, NoteEventScope.pruned_through_seq,
+                   NoteEventScope.pruned_at).where(scope_owner)
+        )).first()
+        last_seq = scope.last_seq if scope else 0
+        pruned_through = scope.pruned_through_seq if scope else 0
+        pruned_at = scope.pruned_at if scope else None
+        if isinstance(start, int) and start > last_seq:
+            await session.rollback()
+            return _body_refusal(
+                f"get_changes: cursor ev:{start} is not from this vault's feed "
+                "(it is ahead of every event here — another vault's cursor, "
+                "another deployment's, or a restore rolled the feed back). "
+                "Start again from a date with `since=\"YYYY-MM-DD\"`.",
+                "invalid_argument",
+            )
+        stmt = select(
+            NoteEvent.seq, NoteEvent.occurred_at, NoteEvent.kind, NoteEvent.path,
+            NoteEvent.from_path, NoteEvent.source, NoteEvent.tool,
+            NoteEvent.actor_kind, NoteEvent.actor_label, NoteEvent.principal_kind,
+            NoteEvent.principal_ref, NoteEvent.gap_reason, NoteEvent.gap_count,
+            NoteEvent.reason,
+        ).where(owner)
+        if isinstance(start, int):
+            stmt = stmt.where(NoteEvent.seq > start)
+        else:
+            stmt = stmt.where(NoteEvent.occurred_at >= start)
+        if note_filter:
+            # `gap` and `reset` say how complete the view is; no filter hides them.
+            stmt = stmt.where(or_(
+                NoteEvent.kind.in_(change_feed.META_KINDS), and_(*note_filter)
+            ))
+        stmt = stmt.order_by(NoteEvent.seq).limit(limit + 1)
+        rows = (await session.execute(stmt)).all()
+        await session.rollback()
+
+    if isinstance(start, int):
+        label = f"ev:{start}"
+        truncated = start < pruned_through
+        floor = start
+    else:
+        label = change_feed.format_time(start)
+        truncated = pruned_through > 0 and (pruned_at is None or start <= pruned_at)
+        floor = 0
+    page = change_feed.ChangesPage(since_label=label, truncated_history=truncated,
+                                   next_since=max(last_seq, floor))
+    last = change_feed.fit_lines(
+        page, rows, principal, settings.max_read_response_chars, limit
+    )
+    if page.more:
+        page.next_since = last if last is not None else floor
+    return change_feed.render_changes(page)

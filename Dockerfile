@@ -1,27 +1,31 @@
-FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM python:3.12-slim
 
 WORKDIR /app
 
 # Install system dependencies
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     curl \
-    libssl3t64=3.5.10-1~deb13u1 \
-    openssl=3.5.10-1~deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Add non-root user
 RUN useradd -m -u 1000 -s /bin/bash appuser
 
 # Install Python dependencies
-COPY requirements.txt requirements-constraints.txt ./
-RUN pip install --no-cache-dir --only-binary=cryptography \
-    -c requirements-constraints.txt -r requirements.txt
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
 COPY alembic.ini .
 COPY alembic/ alembic/
 COPY src/ src/
 COPY scripts/ scripts/
+
+# Ownership proof for the official MCP Registry: its OCI validation reads this
+# label from the published image and requires it to equal `name` in
+# server.json (.github/workflows/registry-publish.yml checks the same thing
+# before it publishes). The org.opencontainers.* labels stay `--label` build
+# arguments in image.yml because they vary per build; this one never does.
+LABEL io.modelcontextprotocol.server.name="io.github.maxkuminov/obsidian-mcp"
 
 USER appuser
 

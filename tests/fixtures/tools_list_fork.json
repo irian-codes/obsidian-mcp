@@ -1,0 +1,87 @@
+[
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Return complete, freshly read guidance files from this selected vault.\n\n    `client` is required: identify the calling application/mode (e.g. `codex`,\n    `chatgpt-chat`), not the model. It is caller-declared context, not authority.\n    Names are exact, case-sensitive ASCII letters/digits/hyphens/underscores,\n    starting with a letter or digit. Omit `topics` or pass [] for base guidance\n    and the generated topic catalog; request catalog names together as needed.\n    Every call includes base files, requested topic files, then additions whose\n    topic AND client match. An unmatched valid client receives common files.\n    Paths are deduplicated in first-occurrence order. Links/includes in files\n    are not followed. Unknown topics or incomplete/oversized guidance refuse\n    the whole guide; there is no implicit instruction file or bundled primer.\n    ",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "client": {
+     "title": "Client",
+     "type": "string"
+    },
+    "topics": {
+     "default": [],
+     "items": {
+      "type": "string"
+     },
+     "title": "Topics",
+     "type": "array"
+    }
+   },
+   "required": [
+    "client"
+   ],
+   "title": "get_vault_guideArguments",
+   "type": "object"
+  },
+  "name": "get_vault_guide",
+  "outputSchema": {
+   "properties": {
+    "result": {
+     "title": "Result",
+     "type": "string"
+    }
+   },
+   "required": [
+    "result"
+   ],
+   "title": "get_vault_guideOutput",
+   "type": "object"
+  },
+  "title": "Vault guide"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Permanently remove a selected empty folder tree. Requires write permission.\n\n    Preflights the whole tree before mutation; refuses files (including hidden\n    files), hidden directories, symlinks, unsafe paths and trees exceeding\n    1,000 directories. Never removes the vault root, ancestors or siblings.\n    Only rmdir is used: the filesystem refuses any directory that gains content\n    after preflight. No file deletion, trash entry or automatic pruning occurs.\n\n    The operation is not atomic. Concurrent changes or permission/assignment\n    failures may stop cleanup after some empty directories were removed; the\n    response reports that count and the stopping point. Inspect before retrying.\n    Retrying rechecks the current tree; an already absent selection is a no-op.\n    Directory identity checks are optimistic, as with existing file operations.\n    No file hash or permanent toggle applies because no file bytes are deleted.\n    ",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "path": {
+     "description": "Vault-relative folder to remove with all descendants, only when the entire tree contains directories and no files.",
+     "title": "Path",
+     "type": "string"
+    }
+   },
+   "required": [
+    "path"
+   ],
+   "title": "delete_empty_folder_treeArguments",
+   "type": "object"
+  },
+  "name": "delete_empty_folder_tree",
+  "outputSchema": {
+   "properties": {
+    "result": {
+     "title": "Result",
+     "type": "string"
+    }
+   },
+   "required": [
+    "result"
+   ],
+   "title": "delete_empty_folder_treeOutput",
+   "type": "object"
+  },
+  "title": "Delete empty folder tree"
+ }
+]

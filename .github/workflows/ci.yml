@@ -28,7 +28,9 @@ jobs:
   tests:
     name: tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Offline suite + the real-Postgres integration modules in one job: ~27 min
+    # on main before #416, which adds ~380 tests. 30 was cancelling green runs.
+    timeout-minutes: 45
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -42,9 +44,9 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
@@ -75,6 +77,17 @@ jobs:
       - name: Verify the mount-namespace harness can run
         run: unshare -Urm --propagation private true
 
+      # tests/integration/test_search_eval_pg.py runs `make search-eval-export`
+      # through real `psql` (#356, design D3), and fails rather than skips when
+      # it is missing. GitHub's Ubuntu image ships the client today; this only
+      # installs it if the image ever stops doing so.
+      - name: Ensure the PostgreSQL client is present
+        run: |
+          if ! psql --version; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client
+            psql --version
+          fi
+
       - name: Run the test suite
         env:
           # Real Postgres for tests/integration/*. The harness creates and drops
@@ -86,6 +99,10 @@ jobs:
           # inflection pair to one the snowball stemmer collapses in both
           # directions (huset/hus; datasenteret/datasenter was not).
           TEST_DATABASE_URL: postgresql+asyncpg://postgres:test@localhost:5432/postgres
+          # tests/test_preserve_file_permissions.py (#447) skips on a
+          # filesystem without POSIX ACLs; here that skip is a failure, so the
+          # permission tests cannot silently stop running.
+          OMCP_TEST_REQUIRE_POSIX_ACL: "1"
         run: pytest -q -rs --junitxml=pytest-report.xml
 
       # House rule: a gate that silently skips is not a gate. The namespace
@@ -119,14 +136,19 @@ jobs:
   # `-include`s that file optionally and `test-schema` uses none of its
   # variables. PYTHON= points the target at setup-python's interpreter, which
   # is the one carrying the installed deps.
+  #
+  # The budget follows the gate, which grows by a handful of cases with every
+  # migration (each case migrates a fresh database to head): about 18 minutes
+  # at 038, about 23 at 039 (#428), where a 20-minute budget cancelled a run
+  # whose every case was passing.
   schema-gate:
     name: schema-gate
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
@@ -150,9 +172,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: "20"
 
@@ -170,19 +192,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Build Docker image
         run: docker build -t obsidian-mcp:ci .
 
       - name: Run Trivy scan
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:
           image-ref: "obsidian-mcp:ci"
           severity: "HIGH,CRITICAL"
           exit-code: "1"
           ignore-unfixed: true
           scanners: "vuln"
+          # The v0.36.0 action defaults to Trivy v0.70.0; keep the scanner at
+          # the version @master installed when this was pinned.
+          version: "v0.77.0"
 
   # Advisory: a new upstream CVE disclosed against a pinned dependency must not
   # block an unrelated PR. It still shows red in the checks list.
@@ -192,9 +217,9 @@ jobs:
     timeout-minutes: 10
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 

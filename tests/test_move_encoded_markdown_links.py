@@ -45,6 +45,20 @@ def test_incoming_href_preserves_label_anchor_and_wiki_alias(encoded):
     )
 
 
+def test_descendant_href_keeps_identity_when_root_has_the_same_relative_path():
+    old, source = "Area/Old.md", "Area/Source.md"
+    destination, sibling = "Area/Child/My Note.md", "Child/My Note.md"
+    before = build_vault_index([(old, 1), (sibling, 2)])
+    after = build_vault_index([(destination, 1), (sibling, 2)])
+    result, count = tools._rewrite_links_in_text(
+        "[Label](./Old.md#Part)", old, destination, source, before
+    )
+    assert count == 1
+    (link,) = extract_links(result)
+    assert resolve_target(link.target, source, after) == 1
+    assert result == "[Label](./Child/My%20Note.md#Part)"
+
+
 def test_encoded_selflink_uses_moved_source_location_for_output():
     body = "[self](./Target%20Space.md#Details%23A)\n"
     assert tools._rewrite_links_in_text(
@@ -91,6 +105,73 @@ def test_nul_in_decoded_href_or_label_is_not_rewritten(href, label):
     body = f"[{label}]({href}#Details)\n"
     assert extract_links(body) == []
     assert tools._rewrite_links_in_text(body, OLD, NEW, SOURCE, _index()) == (body, 0)
+
+
+def test_repeated_extension_does_not_rewrite_the_wrong_incoming_link():
+    literal = "fixture/original/Target Space.md.md"
+    body = "[keep](../original/Target%20Space.md.md#Part)"
+    assert tools._rewrite_links_in_text(
+        body, OLD, NEW, SOURCE, _index((literal, 2))
+    ) == (body, 0)
+
+
+@pytest.mark.parametrize("name", ["Quarter `draft`.md", "Quarter\n1.md", "Quarter\r1.md"])
+def test_wiki_syntax_that_would_hide_a_target_is_refused_but_markdown_round_trips(name):
+    index = build_vault_index([("Old.md", 1)])
+    with pytest.raises(tools.MoveRewriteAmbiguousTarget):
+        tools._rewrite_links_in_text("[[Old#Part|move]]", "Old.md", name, "src.md", index)
+    result, count = tools._rewrite_links_in_text(
+        "[move](Old.md#Part)", "Old.md", name, "src.md", index
+    )
+    assert count == 1
+    (link,) = extract_links(result)
+    assert resolve_target(link.target, "src.md", build_vault_index([(name, 1)])) == 1
+
+
+@pytest.mark.parametrize("name", ["Quarter #1.md", "Quarter|1.md", "Quarter.md.md", "Quarter .md"])
+@pytest.mark.parametrize("link", ["[move](Old.md#Part)", "[[Old#Part|move]]"])
+def test_rewrite_never_introduces_a_lossy_target(name, link):
+    index = build_vault_index([("Old.md", 1), ("Quarter.md", 2)])
+    with pytest.raises(tools.MoveRewriteAmbiguousTarget):
+        tools._rewrite_links_in_text(link, "Old.md", name, "src.md", index)
+
+
+@pytest.mark.parametrize(("source", "destination", "namesake", "body"), [
+    ("A/Link.md", "B/New.md", "A/New.md", "[[Old]] ![[Old#Part|alias]]"),
+    ("A/Link.md", "New.md", "A/New.md", "[[Old]] ![[Old#Part|alias]]"),
+    ("Link.md", "New.md", "A/New.md", "[[Old]] [alias](A/Old.md#Part)"),
+    ("A/Link.md", "B/Old.md", "A2/Old.md", "[[Old]]"),
+])
+def test_move_around_namesake_resolves_to_moved_note(source, destination, namesake, body):
+    old = "A/Old.md"
+    before = build_vault_index([(old, 1), (namesake, 2)])
+    after = build_vault_index([(destination, 1), (namesake, 2)])
+    count = len(extract_links(body))
+    result, rewritten = tools._rewrite_links_in_text(body, old, destination, source, before)
+    assert rewritten == count
+    assert [resolve_target(link.target, source, after) for link in extract_links(result)] == [1] * count
+    if "alias" in body:
+        assert "alias" in result and "#Part" in result
+
+
+@pytest.mark.parametrize("destination", ["B/New.md", "New.md"])
+def test_rewrite_survives_a_sibling_missing_from_the_last_scan(destination):
+    source, old = "A/Link.md", "A/Old.md"
+    before = build_vault_index([(old, 1), (source, 2)])
+    after = build_vault_index([(destination, 1), (source, 2), ("A/New.md", 3)])
+    text, count = tools._rewrite_links_in_text(
+        "[[Old]] ![[Old#Part|alias]]", old, destination, source, before
+    )
+    assert count == 2 and "![[" in text and "#Part|alias" in text
+    assert [resolve_target(link.target, source, after) for link in extract_links(text)] == [1, 1]
+
+
+def test_rewrite_refuses_overlong_resolved_destination():
+    # A short in-vault folder alias can resolve to a longer stored path.
+    path = "/".join(["a" * 204] * 5 + ["New.md"])
+    assert len(path) > tools.MAX_PATH_CHARS
+    with pytest.raises(tools.MoveRewriteAmbiguousTarget):
+        tools._rewrite_links_in_text("[[Old]]", "Old.md", path, "src.md", build_vault_index([("Old.md", 1)]))
 
 
 def test_unrelated_same_basename_keeps_original_bytes():
@@ -185,14 +266,18 @@ def test_generated_href_checks_exact_scanner_boundary(extra, anchor):
         ) == 1
 
 
-@pytest.mark.parametrize("destination", [
-    _boundary_destination(1),
-    "/".join(["文" * 80] * 3 + ["Moved.md"]),
+@pytest.mark.parametrize("destination,code", [
+    (_boundary_destination(1), "resource_limit"),
+    ("/".join(["文" * 80] * 3 + ["Moved.md"]), "resource_limit"),
+    ("Quarter #1.md", "invalid_argument"),
+    ("Quarter.md.md", "invalid_argument"),
+    ("Quarter.MD", "invalid_argument"),
+    ("Quarter.txt", "invalid_argument"),
 ])
-async def test_oversized_generated_href_aborts_before_filesystem_or_database_mutation(
-    monkeypatch, tmp_path, destination
+async def test_invalid_generated_href_aborts_before_filesystem_or_database_mutation(
+    monkeypatch, tmp_path, destination, code
 ):
-    # A valid self rewrite is planned before the oversized incoming rewrite.
+    # For long paths a valid self rewrite precedes the oversized incoming rewrite.
     # Refusing only that source after committing would already be too late.
     originals = {"Old.md": b"[self](Old.md#Self)\n", "src.md": b"[move](Old.md#Incoming)\n"}
     for path, content in originals.items():
@@ -252,13 +337,17 @@ async def test_oversized_generated_href_aborts_before_filesystem_or_database_mut
         current_permission.reset(permission)
 
     assert isinstance(result, BodyOutcome)
-    assert result.refusal.code == "resource_limit"
+    assert result.refusal.code == code
     assert result.disposition == "refused"
     assert "Move aborted" in result
-    assert "src.md" in result
-    assert f"MDLINK_HREF_MAX={MDLINK_HREF_MAX}" in result
+    if code == "resource_limit":
+        assert "src.md" in result
+        assert f"MDLINK_HREF_MAX={MDLINK_HREF_MAX}" in result
+        assert planned_sources == [("Old.md", 1)]
+    else:
+        assert "Old.md" in result and "another note" in result
+        assert planned_sources == []
     assert "Nothing was moved, rewritten or reindexed" in result
-    assert planned_sources == [("Old.md", 1)]
     assert len(statements) == 3 and all(statement.is_select for statement in statements)
     assert commits == []
     assert mutation_calls == []

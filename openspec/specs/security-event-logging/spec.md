@@ -1,7 +1,7 @@
 # security-event-logging Specification
 
 ## Purpose
-TBD - created by archiving change typed-tool-outcomes. Update Purpose after archive.
+Security-relevant refusals and facts are logged as catalogued events with a stable name, a policed field allow-list and a constant message, through one emitter and a flood suppressor, so operators can query them by name and no record carries secrets, note content or endpoint identity outside its declared fields.
 ## Requirements
 ### Requirement: Body outcome events are bounded and response neutral
 The server SHALL emit one bounded generic event per terminal typed body outcome,
@@ -82,8 +82,8 @@ The log formatter SHALL emit only a fixed set of field names declared in one mod
 
 #### Scenario: An unresolved identifier is still recorded, in a submitted field
 
-- **WHEN** a login names a user that does not exist and a token request names a client that does not exist
-- **THEN** each record SHALL carry the submitted identifier in the correspondingly suffixed field, and the unsuffixed field SHALL be absent from that record
+- **WHEN** a login names a user that does not exist and a token request is refused before any client identity resolves, naming a client that does not exist
+- **THEN** each record SHALL carry the submitted identifier in the correspondingly suffixed field — the login's username verbatim within its bound, and the token request's client identifier, when it does not begin with `https://`, only as its `submitted_tag` — and the unsuffixed field SHALL be absent from that record
 
 #### Scenario: The same field name is resolved on the success path
 
@@ -93,7 +93,7 @@ The log formatter SHALL emit only a fixed set of field names declared in one mod
 #### Scenario: A field the emitting path lacks is simply absent
 
 - **WHEN** a refresh-token request is refused before any grant or client row resolves
-- **THEN** the record SHALL carry its reason and the submitted client id, SHALL omit the grant and user fields, and SHALL NOT carry placeholder or empty values for them
+- **THEN** the record SHALL carry its reason and, when the request supplied a client identifier that does not begin with `https://`, that identifier's `submitted_tag`, SHALL omit the grant and user fields, and SHALL NOT carry placeholder or empty values for them
 
 #### Scenario: An administrator acting on another account is distinguishable
 
@@ -380,9 +380,9 @@ The bound already exists and is applied centrally by the formatter, so a caller-
 - **THEN** its key SHALL be the account's row identifier rather than the submitted text, so it is bounded by construction
 
 ### Requirement: A plaintext internal hop SHALL be recorded once per process start as a catalogued event
-The server SHALL declare an `internal_transport_plaintext` event in the security event catalogue at WARNING level with exactly the fields `reason` and `outcome`, and SHALL emit it at most once per hop per process start. `reason` SHALL be `database` or `embedding`; `outcome` SHALL be the database mode that admitted the plaintext session (`prefer` or `disable`) or `override` for the embedding plaintext override. The record SHALL NOT carry a host, port, URL, DSN, username, file path or any other value outside its declared fields, and its message SHALL be a constant.
+The server SHALL declare an `internal_transport_plaintext` event in the security event catalogue at WARNING level with exactly the fields `reason` and `outcome`, and SHALL emit it at most once per hop per process start. `reason` SHALL be `database`, `embedding` or `rerank`; `outcome` SHALL be the database mode that admitted the plaintext session (`prefer` or `disable`) or `override` for the embedding or rerank plaintext override. The record SHALL NOT carry a host, port, URL, DSN, username, file path or any other value outside its declared fields, and its message SHALL be a constant.
 
-Startup records normally stay on the bare logger because the catalogue's suppressor exists to bound flood channels. This one is catalogued anyway: it is a standing security fact that operators query by name, it is emitted at most twice per start, and a catalogued event is the only log shape with a stable name and a policed field set.
+Startup records normally stay on the bare logger because the catalogue's suppressor exists to bound flood channels. This one is catalogued anyway: it is a standing security fact that operators query by name, it is emitted at most three times per start, and a catalogued event is the only log shape with a stable name and a policed field set.
 
 #### Scenario: Catalogue entry
 - **WHEN** the event catalogue and the documented event table are compared
@@ -395,6 +395,10 @@ Startup records normally stay on the bare logger because the catalogue's suppres
 #### Scenario: No endpoint identity in the record
 - **WHEN** the embedding hop's record is emitted for `OLLAMA_URL=http://ollama:11434`
 - **THEN** the serialised record SHALL NOT contain `ollama`, `11434` or `http://`
+
+#### Scenario: No reranker identity in the record
+- **WHEN** the rerank hop's record is emitted for `RERANK_URL=http://gpu-host:8081/v1/rerank`
+- **THEN** the serialised record SHALL carry `reason` `rerank` and SHALL NOT contain `gpu-host`, `8081` or `http://`
 
 ### Requirement: A throttled key creation SHALL be recorded with the authenticated actor as its subject
 
@@ -430,4 +434,257 @@ The server SHALL invoke the security-event emitter exactly once for `usage_refus
 #### Scenario: A requeued row is not a drop
 - **WHEN** a planned row's write fails for a non-data reason and is requeued
 - **THEN** no `usage_refusal_row_dropped` emission SHALL occur
+
+### Requirement: The registration path SHALL be carried on the existing single-outcome events, with exactly one emission per registration and per approval
+The server SHALL NOT add an event for the client registration path. `oauth_client_registered` SHALL carry `registration_kind` `dcr` on every successful Dynamic Client Registration, and `oauth_consent_granted` SHALL carry `registration_kind` (`dcr` or `cimd`) on every consent approval, plus, for a Client ID Metadata Document approval, `cimd_host`, `cimd_ref` and `outcome` (`created`, `refreshed` or `unchanged`). Each successful `/register` SHALL cause exactly one emission and each approval exactly one emission.
+
+#### Scenario: A DCR registration emits once and names its path
+- **WHEN** `/register` succeeds
+- **THEN** exactly one security record SHALL be emitted for it, `oauth_client_registered`, carrying `registration_kind` `dcr`
+
+#### Scenario: A CIMD approval emits once and names its path
+- **WHEN** a user approves `client_id=https://claude.ai/oauth/claude-code-client-metadata` for the first time
+- **THEN** exactly one security record SHALL be emitted for the approval, `oauth_consent_granted`, carrying `registration_kind` `cimd`, `outcome` `created` and `cimd_host` `claude.ai`
+
+#### Scenario: Catalogue entries
+- **WHEN** the event catalogue and the documented event table are compared
+- **THEN** `oauth_client_registered` and `oauth_consent_granted` SHALL declare the added fields in both, and no `oauth_client_registration_path` event SHALL exist
+
+### Requirement: A CIMD client identifier MUST NOT appear in any security record
+Wherever a submitted `client_id` begins with `https://`, at `/authorize`, at `/token` for both grant types and at `/revoke`, the record SHALL carry `cimd_host` (the canonical host when the value parses, otherwise absent) and `cimd_ref` (the first 16 hexadecimal characters of SHA-256 over the full submitted value) and SHALL NOT carry `client_id_submitted`. The rule SHALL be applied by one shared helper used by every OAuth emission site that records a submitted client identifier.
+
+#### Scenario: A token-endpoint mismatch does not log the URL
+- **WHEN** a code is exchanged with `client_id=https://a.example/x` that does not match the code's client
+- **THEN** the `oauth_token_refused` record SHALL carry `cimd_host` `a.example` and a 16-hex `cimd_ref`
+- **AND** it SHALL NOT carry `client_id_submitted` or the string `https://a.example/x`
+
+#### Scenario: Revocation follows the same rule
+- **WHEN** `/revoke` names an `https://` client_id that does not match the token
+- **THEN** the `oauth_revoke_noop` record SHALL carry `cimd_host` and `cimd_ref` and no `client_id_submitted`
+
+### Requirement: A CIMD refusal SHALL be recorded once as an authorization refusal with a closed client_metadata reason
+Every refusal at `/authorize` arising from Client ID Metadata Document handling SHALL emit exactly one `oauth_authorize_refused` record whose `reason` is `client_metadata.` followed by one of `internal_id_submitted`, `url_invalid`, `url_not_canonical`, `fetch_cooldown`, `fetch_budget_exhausted`, `fetch_busy`, `ssrf_refused`, `fetch_failed`, `fetch_timeout`, `http_status`, `too_large`, `content_encoded`, `not_json`, `client_id_mismatch`, `document_invalid`, `redirect_uris_invalid`, `auth_method_unsupported`, `secret_present`, `grant_types_invalid`, `scope_invalid`, `redirect_uri_mismatch` or `metadata_changed`. The record SHALL NOT carry a resolved address, SSRF error text, a response status line or any document content.
+
+#### Scenario: An SSRF refusal does not leak the address
+- **WHEN** a CIMD URL resolving to `10.0.0.5` is refused
+- **THEN** one `oauth_authorize_refused` record SHALL carry `reason` `client_metadata.ssrf_refused`
+- **AND** the serialised record SHALL NOT contain `10.0.0.5`
+
+#### Scenario: The subject is the address, never the host
+- **WHEN** CIMD refusals naming many distinct hosts arrive from one address
+- **THEN** they SHALL share one suppression subject, the trusted client address
+
+### Requirement: Every /authorize and /token terminal path SHALL carry the RFC 8707 resource classification
+Every security record emitted while handling a `GET` or `POST /authorize` or a `/token` request SHALL carry `resource_class`, one of `absent`, `accepted_1`, `accepted_2`, `accepted_3`, `accepted_4`, `unexpected`, `unclassified_rate_limited` or `unclassified_malformed`, and SHALL carry `resource_host` only when the class is `unexpected`. This SHALL include at least `oauth_authorize_refused`, `oauth_consent_granted`, `oauth_consent_denied`, `oauth_cross_user_client_refused`, `oauth_token_issued`, `oauth_token_refreshed`, `oauth_token_refused`, `oauth_code_replay_detected`, `oauth_code_replay_revocation_failed`, `oauth_refresh_reuse_detected`, `oauth_refresh_reuse_revocation_failed`, `oauth_token_rotation_failed` and, for `/token`, `rate_limit_exceeded`. The client-vanished refusal at `POST /authorize` SHALL emit `oauth_authorize_refused` with reason `client_vanished`. The `/token` rate-limiter refusal SHALL be recorded by the existing `rate_limit_exceeded` record with all its required fields and `resource_class` `unclassified_rate_limited`, and no other record. A request whose terminal path has no required outcome event — a successful consent render, the multi-user login redirect, an unhandled exception, or a framework validation failure — SHALL emit exactly one `oauth_resource_classified` record at INFO carrying only `resource_class`, `route` and, when `unexpected`, `resource_host`, with the trusted address as its subject. `resource_host` SHALL be the value's host in ASCII form or the constant `<unparseable>`, and no record SHALL carry the value's scheme, path, query or fragment. The `/token` rate-limiter refusal MUST NOT read or parse the request body. A framework validation failure at `GET /authorize` SHALL be classified from the query string only. One at `POST /authorize` or `/token` SHALL carry `unclassified_malformed` and MUST NOT read the body. The later change that enforces `resource` MAY rely on exactly this evidence — no `unexpected` on any of these records for 14 consecutive days, with `unclassified_rate_limited` and `unclassified_malformed` excluded, because a rate-limited client's value is observed on its next admitted request and a malformed request never reached the authorization server — and on nothing weaker.
+
+#### Scenario: Only the host is recorded
+- **WHEN** `resource=https://other.example/x?token=abc` is sent to `/token`
+- **THEN** the outcome record SHALL carry `resource_class` `unexpected` and `resource_host` `other.example` and SHALL NOT contain `token=abc`
+
+#### Scenario: A replay detection is classified
+- **WHEN** a replayed authorization code with `resource=https://other.example/` revokes its family
+- **THEN** the `oauth_code_replay_detected` record SHALL carry `resource_class` `unexpected`
+
+#### Scenario: A throttled token request is classified
+- **WHEN** `/token` refuses a request by its rate limiter
+- **THEN** exactly one record SHALL be emitted for it, `rate_limit_exceeded`, carrying its required fields and `resource_class` `unclassified_rate_limited` and no `resource_host`
+- **AND** the request body SHALL NOT be read
+
+#### Scenario: A vanished client is an authorization refusal
+- **WHEN** an approval finds the client row deleted by the sweep
+- **THEN** exactly one `oauth_authorize_refused` record SHALL be emitted with reason `client_vanished` and a `resource_class`
+
+#### Scenario: A malformed consent request is classified from its query
+- **WHEN** `GET /authorize?resource=https://other.example/mcp` omits a required parameter and fails framework validation
+- **THEN** exactly one `oauth_resource_classified` record SHALL carry `resource_class` `unexpected` and `resource_host` `other.example`
+
+#### Scenario: A malformed POST is unclassified without a body read
+- **WHEN** `POST /authorize` fails framework validation
+- **THEN** exactly one `oauth_resource_classified` record SHALL carry `resource_class` `unclassified_malformed`, and the body SHALL NOT be read
+
+#### Scenario: The follow-up gate is computable from the records
+- **WHEN** the emitted `/authorize` and `/token` records of a period are counted by `resource_class`
+- **THEN** every request handled in the period SHALL be represented by at least one record, and every record SHALL fall in exactly one of the eight classes
+
+### Requirement: The new fields SHALL be allow-listed with declared types and bounds
+`ALLOWED_FIELDS` SHALL declare `registration_kind` as a string of at most 8 characters, `cimd_ref` of at most 16, `resource_class` of at most 32, and `cimd_host` and `resource_host` of at most 253. `cimd_host`, `cimd_ref`, `resource_class` and `resource_host` SHALL be documented as server-derived values computed from a parsed request value, distinct from both a database-read identifier and a `_submitted` value, and none SHALL ever be a suppression subject. The existing bound on `client_id` SHALL be unchanged; `client_id_submitted` and `client_name_submitted` SHALL be bounded at 32 characters and SHALL carry only a `submitted_tag` value.
+
+#### Scenario: The allow-list sweep covers the new fields
+- **WHEN** the field allow-list AST sweep runs over `src/`
+- **THEN** every emission of the new fields SHALL be in an event that declares it
+
+### Requirement: OIDC linking SHALL be recorded by catalogued events that carry no provider identity
+The catalogue SHALL declare `panel_oidc_linked` (`user_id`, `username`, `client_ip`, `route`) emitted after a first-login bind commits, `panel_oidc_link_set` (`actor_user_id`, `user_id`, `username`, `mode`, `client_ip`, `route`, with `mode` `expect` or `bind`) and `panel_oidc_link_removed` (`actor_user_id`, `user_id`, `username`, `count`, `client_ip`, `route`) emitted after the admin action commits, and SHALL document each in the event table. No OIDC event SHALL carry a subject, issuer, email, group, code, token, ID token, state, nonce, verifier, client secret or exception text.
+
+#### Scenario: First-login bind
+- **WHEN** a pending user binds at first sign-in
+- **THEN** exactly one `panel_oidc_linked` record is emitted, followed by `panel_login_succeeded`, and neither contains the subject or the email
+
+#### Scenario: Admin sets an expectation
+- **WHEN** an admin sets an expected email
+- **THEN** one `panel_oidc_link_set` record with `mode` `expect` is emitted and it does not contain the email
+
+### Requirement: OIDC refusal reasons SHALL be a closed set that never names the resolved user
+`panel_oidc_refused` SHALL carry a `reason` from exactly `capacity`, `state`, `provider`, `token`, `entitlement`, `unlinked`, `email_unverified`, `link_conflict`, `account` and `session_mint`, and SHALL NOT carry `user_id` or `username` for any reason.
+
+#### Scenario: Unverified email refusal
+- **WHEN** a pending bind is refused because `email_verified` is not true
+- **THEN** the record's reason is `email_unverified` and it has no `user_id`
+
+#### Scenario: Retired reason
+- **WHEN** the catalogue's documented reasons are compared with the emitting code
+- **THEN** `mapping` appears in neither
+
+### Requirement: Key-based CIMD client authentication SHALL be recorded with closed reasons and MUST NOT log assertion or key material
+Every refusal caused by `private_key_jwt` document rules, JWKS resolution or assertion verification SHALL be recorded on the endpoint's existing refusal event with a closed reason, and on no new refusal event:
+- at `/authorize`, `oauth_authorize_refused` with `client_metadata.` followed by `jwks_uri_invalid`, `jwks_uri_cross_origin`, `jwks_inline_refused`, `signing_alg_unsupported`, `auth_method_downgrade`, `jwks_fetch_failed`, `jwks_fetch_timeout`, `jwks_http_status`, `jwks_too_large`, `jwks_content_encoded`, `jwks_ssrf_refused`, `jwks_not_json`, `jwks_invalid`, `jwks_private_key` or `jwks_no_usable_key`;
+- at `/token`, `oauth_token_refused` with `invalid_client.<sub>` on a live credential and `invalid_grant.spent_code_<sub>` on a spent code;
+- at `/revoke`, `oauth_revoke_refused` with `reason` `<sub>`.
+
+The assertion subs are `assertion_missing`, `secret_presented`, `assertion_unexpected`, `assertion_type_invalid`, `assertion_malformed`, `assertion_header_invalid`, `assertion_alg_invalid`, `assertion_kid_unknown`, `assertion_key_ambiguous`, `assertion_signature_invalid`, `assertion_claims_invalid`, `assertion_audience_invalid`, `assertion_expired`, `assertion_lifetime_exceeded`, `assertion_not_yet_valid`, `assertion_replayed` and `assertion_replay_cache_full`.
+
+The server SHALL also emit one `oauth_client_jwks_refetched` record per actual JWKS refetch attempt, for either trigger, and none for a cooldown skip or a cache hit. It SHALL be INFO, or WARNING when the outcome is `failed`. Its declared fields are exactly `client_id` (the resolved row), `cimd_host`, `client_ip`, `trigger` (`kid_miss` or `stale`), `outcome` (`updated`, `kid_still_absent` or `failed`), `reason` (a `jwks_*` sub when failed) and `route`.
+
+No record SHALL carry an assertion or any part of one, a `jti`, a `kid`, a key or JWKS member, an unverified `iss`, a `jwks_uri`, or an `https://` client identifier.
+
+#### Scenario: An assertion failure names its check and nothing else
+- **WHEN** a ChatGPT refresh is refused because the assertion's `aud` is wrong
+- **THEN** one `oauth_token_refused` record SHALL carry `reason` `invalid_client.assertion_audience_invalid`, the row's `client_id` and `cimd_host` `chatgpt.com`
+- **AND** the record SHALL NOT contain the assertion, its `jti`, its `kid` or any URL
+
+#### Scenario: A refetch is recorded once
+- **WHEN** a kid-miss or stale refetch replaces a row's snapshot
+- **THEN** exactly one `oauth_client_jwks_refetched` record SHALL be emitted with `outcome` `updated`, and the request's own outcome event SHALL be emitted as usual
+
+#### Scenario: A failed stale refetch is recorded and the request proceeds
+- **WHEN** a stale refetch fails and the request then succeeds on the stored snapshot
+- **THEN** exactly one `oauth_client_jwks_refetched` record SHALL be emitted with `trigger` `stale` and `outcome` `failed`, and the request's success event SHALL be emitted as usual
+
+#### Scenario: Catalogue entries
+- **WHEN** the event catalogue and the documented event table are compared
+- **THEN** `oauth_client_jwks_refetched` SHALL be declared in both with the same fields, and the documented reason lists of `oauth_authorize_refused`, `oauth_token_refused` and `oauth_revoke_refused` SHALL include the added values
+
+### Requirement: Unresolved client identifiers and client names SHALL be logged only as a keyed submitted tag
+The `client_id_submitted` and `client_name_submitted` fields SHALL carry only the value of one function, `submitted_tag`, and MUST NOT carry the caller's text or any part of it copied from the input. For a non-empty string, `submitted_tag` SHALL return `tag:` followed by the first 8 lowercase hexadecimal characters of HMAC-SHA256 over the value's UTF-8 encoding under a key derived from `SECRET_KEY` for this purpose only, then `/`, then the class `hex` when the value consists only of hexadecimal digits, `b64url` when it consists only of `A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`, and `text` otherwise, then `/` and the value's length in characters capped at 999999. For the empty string it SHALL return `empty/0`. For a non-string, or when no key can be derived, it SHALL return nothing, so that the field is absent, and it SHALL NOT raise. Identical values SHALL produce identical tags under the same `SECRET_KEY`. The shared helper that derives the OAuth submitted-client fields and the dynamic client registration record SHALL obtain the value from this function. The existing rules SHALL be unchanged: an `https://` client identifier is logged only as `cimd_host` and `cimd_ref`, a submitted identifier is not logged once a client row has resolved, and a request that supplied no identifier records no `client_id_submitted`.
+
+#### Scenario: A pasted access token is not logged
+- **WHEN** an `authorization_code` request to `/token` omits `code` and names as `client_id` a 64-character hexadecimal canary that matches no client, and the event's allowance is available
+- **THEN** the `oauth_token_refused` record SHALL carry `client_id_submitted` equal to `submitted_tag` of the canary, which ends in `/hex/64`
+- **AND** no field, message or rendered line of any record emitted for the request SHALL contain any 12-character substring of the canary
+
+#### Scenario: Identical submitted values correlate
+- **WHEN** two such `/token` requests name the same non-`https://` unknown `client_id`
+- **THEN** both `oauth_token_refused` records SHALL carry the identical `client_id_submitted` tag
+
+#### Scenario: The tag depends on the key
+- **WHEN** `submitted_tag` is computed for the same value under two different `SECRET_KEY` values
+- **THEN** the two digests SHALL differ, and neither SHALL equal the first 8 hexadecimal characters of the plain SHA-256 of the value
+
+#### Scenario: A registered client name is tagged
+- **WHEN** a dynamic client registration succeeds with `client_name` `Some Connector`
+- **THEN** the `oauth_client_registered` record SHALL carry `client_name_submitted` matching `tag:<8 hex>/text/14` and SHALL NOT contain the string `Some Connector`
+
+#### Scenario: The CIMD, absent and resolved branches are unchanged
+- **WHEN** a refused `/token` request names an `https://` client identifier, or supplies no `client_id`, or is refused after its client row resolved
+- **THEN** the record SHALL carry no `client_id_submitted`, and in the first case SHALL carry `cimd_ref`, and `cimd_host` whenever a canonical host can be derived from the identifier, as before
+
+#### Scenario: An empty client_id is recorded as empty
+- **WHEN** a `/revoke` request carries `client_id=` with an empty value and reaches the no-op outcome
+- **THEN** the `oauth_revoke_noop` record SHALL carry `client_id_submitted` `empty/0`
+
+### Requirement: A value that is not a submitted tag SHALL be dropped from a tag-only field
+Both the security-event emitter and the log formatter SHALL drop a present `client_id_submitted` or `client_name_submitted` value whose whole string, before any truncation, does not match `^(?:tag:[0-9a-f]{8}/(?:hex|b64url|text)/[0-9]{1,6}|empty/0)$`, and the record SHALL otherwise be emitted unchanged; an absent value SHALL NOT be a violation. The emitter SHALL apply the check before the log record is created, so that the raw value never becomes an attribute of the record. Under strict mode the emitter SHALL raise its field error instead of dropping. A source check over both structured logging forms under `src/` — the emitter's keyword arguments and literal `extra` dictionaries on logger calls — SHALL fail when either field is given a value that is neither a call to `submitted_tag` nor an attribute of the shared submitted-client helper's result.
+
+#### Scenario: A call site that forgets the helper loses the field
+- **WHEN** a security event is emitted with strict mode explicitly off and `client_id_submitted` set to raw text
+- **THEN** the record SHALL be emitted without a `client_id_submitted` field and no attribute of the log record SHALL hold the raw text
+
+#### Scenario: Strict mode raises
+- **WHEN** the same emission runs under strict mode
+- **THEN** the emitter SHALL raise its field error naming the field
+
+#### Scenario: The formatter drops raw text that bypassed the emitter
+- **WHEN** a plain logger call passes `client_name_submitted` with raw text as an extra field
+- **THEN** the formatted line SHALL contain no `client_name_submitted` field
+
+#### Scenario: The source check covers a literal extra dictionary
+- **WHEN** a module under `src/` passes `client_name_submitted` with any expression other than an approved one inside a literal `extra` dictionary
+- **THEN** the source check SHALL fail and name the module and line
+
+### Requirement: The route field SHALL be the template of the route the path matches, never the raw path
+Every security record's `route` field SHALL hold the path template of the first effective application route, in registration order and including every route contributed by an included router with its prefix, whose path pattern matches the request path, with path parameters written as `{name}` and a mounted application written as its prefix followed by `/{path}`. A value that already equals a registered template or `{unrouted}` SHALL be kept unchanged, so that converting twice yields the same template. It SHALL hold `{unrouted}` when no route matches or when no route table has been registered in the process, and SHALL be absent when the passed value is not a string. The templates SHALL be derived from the running application's effective route enumeration after every route is mounted and SHALL NOT be maintained as a separate list. Neither registering the templates nor converting a value SHALL raise; an entry that cannot be used SHALL be skipped and counted, and a conversion error SHALL yield `{unrouted}`. The emitter SHALL convert the value before the log record is created and the formatter SHALL convert any `route` value it renders, so that no call site has to change. No suppression subject or allowance key SHALL be derived from `route`.
+
+#### Scenario: A path parameter is not logged
+- **WHEN** a non-admin's request to revoke API key 4 at `/admin/keys/4/revoke` is refused
+- **THEN** the `panel_forbidden` record SHALL carry `route` `/admin/keys/{key_id}/revoke`
+
+#### Scenario: Caller text in an unrouted path is not logged
+- **WHEN** a security event is emitted, with the application's route table registered, for a request path under `/admin/` that matches no route and contains a 64-character hexadecimal segment
+- **THEN** the record SHALL carry `route` `{unrouted}` and SHALL NOT contain that segment
+
+#### Scenario: The MCP mount is one template
+- **WHEN** a request to `/mcp/` with an unknown bearer token is refused
+- **THEN** the `auth_failure` record SHALL carry `route` `/mcp/{path}`
+
+#### Scenario: A parameterless path is unchanged
+- **WHEN** a `/token` request is refused
+- **THEN** every record that carries `route` for it SHALL carry `/token`
+
+#### Scenario: The real application is covered in both modes
+- **WHEN** the application is built with multi-user mode on and with it off and its templates are registered
+- **THEN** no entry SHALL be skipped, `/token`, `/transfer/upload` and `/admin/keys/4/revoke` SHALL map to `/token`, `/transfer/upload` and `/admin/keys/{key_id}/revoke`, and every registered template's example path SHALL map back to that template
+
+#### Scenario: A typed converter survives both conversions
+- **WHEN** a route `/things/{id:int}` is registered and a record is emitted with `route` `/things/42`
+- **THEN** both the record attribute and the rendered line SHALL carry `/things/{id}`
+
+#### Scenario: A new route needs no logging change
+- **WHEN** a route is added to any router included in the application
+- **THEN** its template SHALL appear in `route` without any change to the logging module
+
+### Requirement: The application access log SHALL NOT carry any query component
+The query filter SHALL remove everything from the first `?` of the request target of every uvicorn HTTP access-log record and of every uvicorn WebSocket handshake record on the `uvicorn.error` logger (uvicorn's own handshake lines and the `websockets` library's DEBUG request line in both of its formats), for every path and with no list of parameter names, SHALL drop the `websockets` library's DEBUG request- and response-header lines on that logger, and SHALL leave every other record unchanged. It SHALL replace the filter that stripped the query only from the OIDC callback, and configuring logging more than once SHALL leave exactly one such filter on each of the two loggers.
+
+#### Scenario: An arbitrary target loses its query
+- **WHEN** uvicorn logs `GET /health?access_token=SECRET`
+- **THEN** the rendered access line SHALL contain `/health` and SHALL NOT contain `SECRET` or `?`
+
+#### Scenario: The OIDC callback is still covered
+- **WHEN** uvicorn logs the OIDC callback with `?code=SECRET&state=SECRET`, under each spelling the callback filter covered before
+- **THEN** the rendered access line SHALL NOT contain `SECRET`
+
+#### Scenario: A WebSocket handshake loses its query
+- **WHEN** uvicorn logs a refused WebSocket handshake to `/health?code=SECRET` with status 403, and an accepted one to `/x?code=SECRET`
+- **THEN** neither rendered line SHALL contain `SECRET`, and other `uvicorn.error` records SHALL be unchanged
+
+#### Scenario: A real upgrade at DEBUG logs no query and no header
+- **WHEN** a WebSocket upgrade to `/health?code=SECRET` carrying `Authorization: Bearer TOKEN` is driven through uvicorn's HTTP protocol into each installed WebSocket implementation, with `uvicorn.error` at DEBUG
+- **THEN** no record captured on that logger SHALL contain `SECRET` or `TOKEN`, no header line SHALL be emitted, and the request line SHALL still be logged with its path
+
+#### Scenario: An encoded question mark in the path is not a query
+- **WHEN** a request path contains a percent-encoded `?` and no query
+- **THEN** the logged target SHALL keep `%3F` and the rest of the path
+
+#### Scenario: A target without a query is untouched
+- **WHEN** uvicorn logs `POST /token`
+- **THEN** the rendered access line SHALL be byte-identical to the line produced without the filter
+
+#### Scenario: Reconfiguration installs one filter
+- **WHEN** logging is configured twice in one process
+- **THEN** the `uvicorn.access` and `uvicorn.error` loggers SHALL each carry exactly one query filter and no OIDC-callback-only filter remains
+
+### Requirement: Dynamic client registration SHALL refuse strings that cannot be encoded as UTF-8 before any database statement
+The registration endpoint SHALL refuse a `client_name` that cannot be encoded as UTF-8 with the existing `invalid_client_metadata` 400 response, and a redirect URI that cannot be encoded as UTF-8 with the existing `invalid_redirect_uri` 400 response, each with one `oauth_client_registration_refused` record carrying the matching reason, before any database statement is issued, so that no driver error can carry the submitted text into a log. A `scope` that cannot be encoded as UTF-8 SHALL keep its existing `invalid_scope` 400 refusal, issued before any database statement.
+
+#### Scenario: An unpaired surrogate in client_name
+- **WHEN** a registration body carries a `client_name` made of a 64-character hexadecimal canary followed by an unpaired surrogate
+- **THEN** the response SHALL be the `invalid_client_metadata` 400, no database statement SHALL be issued, and no log record or rendered line SHALL contain any 12-character substring of the canary
+
+#### Scenario: An unpaired surrogate in a redirect URI
+- **WHEN** a registration body carries a redirect URI containing an unpaired surrogate
+- **THEN** the response SHALL be the `invalid_redirect_uri` 400 and no database statement SHALL be issued
+
+#### Scenario: An unpaired surrogate in scope keeps its existing refusal
+- **WHEN** an otherwise valid registration body carries `scope` `read` followed by an unpaired surrogate
+- **THEN** the response SHALL be the existing `invalid_scope` 400 and no database statement SHALL be issued
 

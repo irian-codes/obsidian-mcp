@@ -1891,7 +1891,9 @@ and canonical path with the original descriptors. This covers all four task
 writers and both paths of a move, even without hashes. Only the pinned
 descriptor is used for writing. A folder change stops the call without
 retrying. If the destination was already written, the move reports a
-partial result and leaves the source intact. A change after the final
+partial result and leaves the source intact. Its recovery line identifies
+the failed path and asks the caller to locate the original notes. A new
+file at the old path can have identical bytes. A change after the final
 check can still race publication.
 
 **The conflict retry.** When publication reports an in-call conflict **and the
@@ -2634,7 +2636,7 @@ prose a fixed shape — `destination:` and `source:` lines stating only what
 this call verified (it never says the source holds the task unless a re-read
 found it there; a source it did not write is "this call did not change it";
 a destination line says when it was re-checked; review r4), a `complete with:` line naming the exact call that finishes
-the move (string arguments as ASCII-only JSON), the destination's
+the move (except for the folder identity case above), the destination's
 `content_hash` and `index (destination): …`. Every completing call omits
 `to_expected_hash` or passes a fresh one, and the line says so when the call
 supplied one. No completing call repeats the original `expected_hash` (a

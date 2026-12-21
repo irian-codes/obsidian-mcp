@@ -10081,10 +10081,10 @@ def _move_incomplete(
     *, reason: str, src_rel: str, dst_rel: str, task_id: str, dest_line: int,
     dest_id: str | None, expected_hash: str | None, to_hash_supplied: bool,
     dest_published: bool, dest_hash: str | None, dest_refresh, detail: str | None = None,
-    current_id: str | None = None,
+    current_id: str | None = None, unverified_folder: str | None = None,
 ) -> BodyOutcome:
     """D11: `task_move_incomplete`, rendered partial. Each line states only
-    what this call verified; `complete with:` names the exact call."""
+    what this call verified. A changed folder invalidates path-based recovery."""
     P, D = _escape_task_path(src_rel), _escape_task_path(dst_rel)
     J = dest_id or "none"
     # Every sentence below states only what this call verified (review r4).
@@ -10101,7 +10101,18 @@ def _move_incomplete(
     plain = _completing_call(src_rel, task_id, dst_rel)
     resume = _completing_call(src_rel, task_id, dst_rel, resume=True)
     edited = _completing_call(src_rel, "<its new id>", dst_rel, allow_duplicate=True)
-    if reason == "concurrent_write":
+    if unverified_folder is not None:
+        # The old path may already name a byte-identical replacement.
+        dest = f"this call wrote the task at line {dest_line}, id {J} in the original folder"
+        if reason == "destination_unverified":
+            dest += ". Its current location is unverified"
+        else:
+            dest += " (re-checked before the source write)"
+        src = "this call did not remove the task"
+        complete = (f"stop and report. Could not confirm the original folder for "
+                    f"`{_escape_task_path(unverified_folder)}`. Locate both original notes "
+                    "before deciding how to recover.")
+    elif reason == "concurrent_write":
         dest = holds
         src = ("another writer changed it during this call; this call did not remove the "
                "task; re-read it to choose the completing call")
@@ -10172,7 +10183,7 @@ def _move_incomplete(
         dest = written
         src = unchanged
         complete = f"{resume} once the vault assignment is restored"
-    if to_hash_supplied and dest_published:
+    if to_hash_supplied and dest_published and unverified_folder is None:
         complete += (" (omit to_expected_hash, or pass the destination's fresh content_hash: "
                      "the one this call sent is stale)")
     lines = [
@@ -10182,7 +10193,8 @@ def _move_incomplete(
         f"complete with: {complete}",
     ]
     if dest_published and dest_hash is not None:
-        lines.append(f"destination content_hash: {dest_hash}")
+        label = "destination content_hash" if unverified_folder is None else "destination content_hash at insertion"
+        lines.append(f"{label}: {dest_hash}")
     lines.append(_index_line("destination", dest_refresh))
     timing.record("move_outcome", f"incomplete:{reason}")
     return BodyOutcome(
@@ -10520,9 +10532,8 @@ async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, ef
         except _TaskParentChanged as exc:
             if not dest_published:
                 return exc.refusal()
-            if exc.path == to_path:
-                return incomplete("destination_unverified", detail="could not confirm the original folder")
-            return incomplete("concurrent_write")
+            reason = "destination_unverified" if exc.path == to_path else "concurrent_write"
+            return incomplete(reason, unverified_folder=exc.path)
         except _DestinationCheckFailed as exc:
             reason = {"changed": "destination_changed",
                       "not_a_task": "destination_not_a_task"}.get(exc.state, "destination_unverified")

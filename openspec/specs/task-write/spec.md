@@ -431,7 +431,7 @@ A file without a final terminator SHALL keep none.
 - record a `modified` change-feed event attributed to the caller after a confirmed publication;
 - return typed body outcomes whose refusals end with one `MCP-REFUSAL` line.
 
-**`expected_hash`.** Each SHALL accept an optional `expected_hash`, compared against the whole file immediately after the in-call read, with the existing codes. When the deployment requires a precondition, `complete_task`, `update_task` and `add_task` SHALL reject a missing hash before publication. A suffixed id always requires `expected_hash`.
+**`expected_hash`.** Each SHALL accept an optional `expected_hash`, compared against the whole file immediately after the in-call read, with the existing codes. When the deployment requires a precondition, `complete_task` and `update_task` with a bare id SHALL treat the resolved `(path, id)` as satisfying it, and `add_task` SHALL be exempt. A suffixed id always requires `expected_hash`.
 
 **Response.** A success response SHALL include:
 
@@ -453,13 +453,14 @@ Usage logs SHALL NOT record task description or context text.
 #### Scenario: A task's parent directory changes during planning
 - **WHEN** required mode is active and a task writer's target parent has moved or been replaced before its last publication check
 - **THEN** the tool SHALL stop without writing through the old parent, even if the bytes still match
+- **AND** it SHALL NOT retry a changed path as a content conflict, even if the caller supplied no hash
 - **AND** this SHALL include a repointed in-vault folder alias whose old target still exists
 - **AND** for a move within one note both requested paths SHALL still identify the note pinned during move classification
 - **AND** a cross-note move that already inserted the task SHALL report the partial result and leave the source copy intact
 
-#### Scenario: Required mode needs the whole-note hash
+#### Scenario: Required mode is satisfied by the id
 - **WHEN** `WRITE_PRECONDITION_REQUIRED=true` and `complete_task` is called with a bare id and without `expected_hash`
-- **THEN** it SHALL refuse with `precondition_required`. A mismatched hash SHALL be refused with `stale_precondition`.
+- **THEN** it SHALL proceed, and a supplied `expected_hash` that does not match SHALL be refused with `stale_precondition`
 
 #### Scenario: Usage params hold no task text
 - **WHEN** `add_task(text="Call the bank about the mortgage", context="ref 1234")` runs
@@ -885,12 +886,12 @@ Both publications replace an existing regular file, and each SHALL apply the edi
 - **WHEN** after the destination publication the presence check's read of `Project.md` fails with a permission error
 - **THEN** `Inbox.md` SHALL be byte-identical, and the answer SHALL be `task_move_incomplete` with `reason` `destination_unverified`, whose `destination:` line says the contents could not be verified
 
-### Requirement: Every failure after the destination publication SHALL be a named partial outcome that states only what the tool verified and describes recovery
+### Requirement: Every failure after the destination publication SHALL be a named partial outcome that states only what the tool verified and names the call that completes the move
 
 - **Before the destination publication**, every refusal SHALL leave both notes byte-identical, and SHALL carry `nothing_written: true` wherever its code carries it for the other task write tools (the task codes, the precondition codes and `concurrent_write`); a body code such as `invalid_argument`, `content_unsafe` or `io_failure` SHALL render as it does for those tools. A destination in-call conflict without `to_expected_hash` SHALL repeat the whole sequence from reading both notes, at most 3 attempts, then refuse with `concurrent_write`, nothing written.
-- **An OS error from the destination publication** SHALL leave the source untouched. A permission rule that could not be applied (`PermissionsNotApplied`, raised before anything is published) SHALL be answered `io_failure`, nothing written in either note. Any other OS error SHALL be answered `publication_uncertain` as a partial outcome, saying the destination may hold the task and directing the caller to stop and report the uncertainty in required mode. Optional mode SHALL name both completing calls (`resume=true` if `read_note` shows the lines there, the plain call otherwise).
-- **After the destination publication**, a stop SHALL be answered with the code `task_move_incomplete`, a partial outcome that SHALL NOT carry `nothing_written`. Its prose SHALL carry a `destination:` line and a `source:` line, each stating only what this call verified, and a `complete with:` line describing recovery under the active precondition policy. It SHALL NOT say the source holds the task unless a re-read in this call found it there, nor state any note's current state that this call did not verify (a source this call did not write is described as not changed by this call); a destination line re-checked by the presence check SHALL say so. Its `MCP-REFUSAL` line SHALL carry `path` (the source), `destination_path`, `source_id`, `destination_id` (absent for `destination_changed`, `destination_not_a_task` and `destination_unverified`) and `reason`.
-- **Reasons and their completing calls.** In required mode the recovery advice SHALL tell the caller to stop, report the partial result and obtain both fresh hashes before any authorized recovery. In optional mode every completing call below SHALL omit `to_expected_hash`, or pass a fresh destination `content_hash`: the destination publication changed the destination, so the original call's `to_expected_hash` is stale and would be refused `stale_precondition`. The response's `complete with:` line SHALL say so whenever the original call supplied one. No completing call SHALL repeat the original call's `expected_hash`, which a concurrent source edit makes stale: a call naming a bare id SHALL omit `expected_hash`; a call naming a suffixed id SHALL name the source's fresh `content_hash` from a `read_note` of it; and a call naming an id the caller takes from a current listing SHALL say to add that fresh `content_hash` when the id carries a suffix.
+- **An OS error from the destination publication** SHALL leave the source untouched. A permission rule that could not be applied (`PermissionsNotApplied`, raised before anything is published) SHALL be answered `io_failure`, nothing written in either note. Any other OS error SHALL be answered `publication_uncertain` as a partial outcome, saying the destination may hold the task and naming both completing calls (`resume=true` if `read_note` shows the lines there, the plain call otherwise).
+- **After the destination publication**, a stop SHALL be answered with the code `task_move_incomplete`, a partial outcome that SHALL NOT carry `nothing_written`. Its prose SHALL carry a `destination:` line and a `source:` line, each stating only what this call verified, and a `complete with:` line naming the exact call that completes the move. It SHALL NOT say the source holds the task unless a re-read in this call found it there, nor state any note's current state that this call did not verify (a source this call did not write is described as not changed by this call); a destination line re-checked by the presence check SHALL say so. Its `MCP-REFUSAL` line SHALL carry `path` (the source), `destination_path`, `source_id`, `destination_id` (absent for `destination_changed`, `destination_not_a_task` and `destination_unverified`) and `reason`.
+- **Reasons and their completing calls.** Every completing call below SHALL omit `to_expected_hash`, or pass a fresh destination `content_hash`: the destination publication changed the destination, so the original call's `to_expected_hash` is stale and would be refused `stale_precondition`. The response's `complete with:` line SHALL say so whenever the original call supplied one. No completing call SHALL repeat the original call's `expected_hash`, which a concurrent source edit makes stale: a call naming a bare id SHALL omit `expected_hash`; a call naming a suffixed id SHALL name the source's fresh `content_hash` from a `read_note` of it; and a call naming an id the caller takes from a current listing SHALL say to add that fresh `content_hash` when the id carries a suffix.
 
 | `reason` | when | `complete with:` |
 |---|---|---|
@@ -979,7 +980,7 @@ A single `move_task` call without `allow_duplicate`, together with its completin
 
 `expected_hash` SHALL bind the source note's whole bytes and `to_expected_hash` the destination's, each compared by the existing precondition ladder immediately after that note's in-call read, with the existing codes. A `stale_precondition` refusal SHALL name the note whose hash differed.
 
-When the deployment requires preconditions, a move SHALL require `expected_hash` and SHALL also require `to_expected_hash` if the destination is a distinct note. Both checks SHALL precede publication. Immediately before inserting the task the server SHALL recheck the source bytes. Immediately before removing the source it SHALL recheck the complete destination bytes against the published result or, on resume, the original read. In required mode each peer check SHALL confirm that the original parent directory is still at the requested path. A difference SHALL stop the move without automatic retry. A partial result after insertion SHALL identify the insertion hash as historical if the destination subsequently changed. A suffixed id always requires `expected_hash`.
+When the deployment requires preconditions, a bare id SHALL satisfy the requirement for the source, a suffixed id SHALL always require `expected_hash`, and the destination SHALL be exempt, as for `add_task`. A supplied hash SHALL still be compared.
 
 When `path` and `to_path` resolve to the same note, `to_expected_hash` SHALL be absent or equal to `expected_hash`, and `resume` SHALL be false, else the call SHALL be refused with `invalid_argument`. `resume=true` combined with `allow_duplicate=true` or with `to_section` SHALL be refused with `invalid_argument` before any read. When they name the same file through two different vault paths (equal device and inode), the call SHALL be refused with `invalid_argument` before any publication.
 
@@ -989,7 +990,7 @@ When `path` and `to_path` resolve to the same note, `to_expected_hash` SHALL be 
 
 #### Scenario: Required mode with a bare id
 - **WHEN** `WRITE_PRECONDITION_REQUIRED=true` and `move_task` is called with a bare id and no hashes
-- **THEN** it SHALL refuse with `precondition_required` and neither note SHALL change
+- **THEN** it SHALL proceed
 
 #### Scenario: Two paths to one file are refused
 - **WHEN** `path` and `to_path` are two hard links to one file

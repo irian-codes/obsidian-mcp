@@ -350,18 +350,18 @@ async def test_crlf_blockquote_fence_and_frontmatter_lookalikes(sessionmaker, va
     assert disk(vault, "shapes.md") == before
 
 
-async def test_required_mode_rejects_unguarded_task_writes(sessionmaker, vault, monkeypatch):
+async def test_required_mode_is_satisfied_by_a_bare_id(sessionmaker, vault, monkeypatch):
     monkeypatch.setattr(settings, "write_precondition_required", True)
     put(vault, "req.md", "- [ ] a\n- [ ] b\n")
     await index()
     ids = ids_by_text(await call("list_tasks", path="req.md"))
     out = await call("complete_task", path="req.md", id=ids["a"])
-    assert code(out) == "precondition_required", out
+    assert code(out) is None, out
     out = await call("update_task", path="req.md", id=ids["b"], priority="high",
                      expected_hash="sha256:" + "0" * 64)
     assert code(out) == "stale_precondition"
     out = await call("add_task", path="req.md", text="c")
-    assert code(out) == "precondition_required", out
+    assert code(out) is None, out
     # The generic writer still refuses an unguarded edit in this mode.
     out = await call("edit_note", path="req.md", content="x", append=True)
     assert code(out) == "precondition_required"

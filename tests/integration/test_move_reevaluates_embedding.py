@@ -198,15 +198,15 @@ async def move_with_the_indexer(root, frm: str, to: str) -> None:
 MOVERS = {"move_note": move_with_the_tool, "indexer": move_with_the_indexer}
 
 
-@pytest.fixture
-def guarded_openai(vault, monkeypatch, tmp_path):
+@pytest.fixture(params=[embedding_budget.SMALL, embedding_budget.LARGE])
+def guarded_openai(vault, monkeypatch, tmp_path, request):
     ledger = tmp_path / "allowance.db"
     embedding_budget.init_ledger(ledger, {"migration": 50_000_000})
     for key, value in {
         "embedding_provider": "openai",
         "openai_api_key": "test-key",
         "openai_base_url": embedding_budget.BASE_URL,
-        "openai_embedding_model": embedding_budget.MODEL,
+        "openai_embedding_model": request.param,
         "openai_embedding_budget_db": ledger,
         "openai_embedding_budget_mode": "migration",
         "openai_embedding_budget_usd": Decimal("1.00"),
@@ -256,7 +256,7 @@ async def test_exclusion_rechecked_before_each_post(
         if when == "retry":
             return httpx.Response(503)
         return httpx.Response(200, json={
-            "model": embedding_budget.MODEL,
+            "model": settings.openai_embedding_model,
             "data": [{"index": 0, "embedding": [1.0] + [0.0] * (DIM - 1)}],
             "usage": {"prompt_tokens": 1, "total_tokens": 1},
         })

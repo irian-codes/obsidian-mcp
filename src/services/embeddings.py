@@ -1580,6 +1580,26 @@ def _input_token_bound(inputs: list[str]) -> int:
     return sum(max(1, len(item.encode("utf-8"))) for item in inputs)
 
 
+def _usable_openai_vector(vector: object, dimensions: int) -> bool:
+    """Check cosine search at both storage and candidate selection precision."""
+    if not isinstance(vector, list) or len(vector) != dimensions or not all(
+        _vector_number_ok(value) for value in vector
+    ):
+        return False
+    import numpy as np
+    from src.services import vector_index
+
+    # A finite JSON number can still underflow or overflow during storage
+    # or when the index computes the squared norm.
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        stored = np.asarray(vector, dtype=np.float32)
+        if vector_index.index_enabled(dimensions):
+            # The index and query both cast to halfvec and accumulate in
+            # float32. A usable halfvec also implies a usable stored vector.
+            stored = stored.astype(np.float16).astype(np.float32)
+        return 0 < float(stored @ stored) < math.inf
+
+
 DocumentStage = Literal["reserve", "submit"]
 DocumentCheck = Callable[[DocumentStage], Awaitable[None]]
 
@@ -1593,7 +1613,7 @@ class OpenAIProvider:
     BASE_DELAY = 1.0
 
     async def _post(
-        self, inputs: list[str], *, following_tokens: int = 0,
+        self, inputs: list[str], *, following_units: int = 0,
         check_document: DocumentCheck | None = None,
     ) -> list[list[float]]:
         url = f"{settings.openai_base_url.rstrip('/')}/embeddings"
@@ -1617,12 +1637,14 @@ class OpenAIProvider:
             if (
                 path is None or mode is None or usd is None
                 or url != f"{embedding_budget.BASE_URL}/embeddings"
-                or payload["model"] != embedding_budget.MODEL
+                or payload["model"] not in embedding_budget.CENTS_PER_MILLION
             ):
                 raise embedding_budget.EmbeddingBudgetError(
                     "OpenAI embedding price or budget could not be verified."
                 )
-            budget = embedding_budget.BudgetLedger(path, mode, embedding_budget.token_limit(usd))
+            budget = embedding_budget.BudgetLedger(
+                path, mode, embedding_budget.allowance_units(usd), settings.openai_embedding_model
+            )
             upper_tokens = _input_token_bound(inputs)
 
         async def authorize() -> None:
@@ -1631,7 +1653,7 @@ class OpenAIProvider:
                 if check_document is not None:
                     await check_document("reserve")
                 reservation = await asyncio.to_thread(
-                    budget.reserve, upper_tokens, following_tokens=following_tokens
+                    budget.reserve, upper_tokens, following_units=following_units
                 )
             # The worker may have waited for a thread or a busy ledger. A
             # move during that wait must also stop the outgoing request.
@@ -1641,6 +1663,11 @@ class OpenAIProvider:
         async def parse(response: httpx.Response) -> list[list[float]]:
             data = response.json()
             rows = data.get("data") if isinstance(data, dict) else None
+            if budget is not None and (
+                not isinstance(rows, list)
+                or any(not isinstance(row, dict) or type(row.get("index")) is not int for row in rows)
+            ):
+                raise embedding_budget.EmbeddingBudgetError("Invalid OpenAI embedding response.")
             if isinstance(rows, list):
                 rows = sorted(rows, key=lambda r: r.get("index", -1))
             # Per request, like Ollama's slice check: exactly one vector
@@ -1655,10 +1682,17 @@ class OpenAIProvider:
                     f"OpenAI returned {got} vectors with indices not "
                     f"exactly 0..{len(inputs) - 1} for {len(inputs)} inputs"
                 )
-            vectors = [r["embedding"] for r in rows]
             if budget is not None and reservation is not None:
+                if data.get("model") != budget.model or any(
+                    not _usable_openai_vector(row.get("embedding"), payload["dimensions"])
+                    for row in rows
+                ):
+                    raise embedding_budget.EmbeddingBudgetError(
+                        "OpenAI embedding model or vector did not match the request. "
+                        "Semantic indexing paused. Keyword search is available."
+                    )
                 await asyncio.to_thread(budget.reconcile, reservation, data, upper_tokens)
-            return vectors
+            return [row["embedding"] for row in rows]
 
         def input_limit(response: httpx.Response) -> Exception | None:
             reason = _input_limit_reason(
@@ -1715,14 +1749,22 @@ class OpenAIProvider:
         # No vectors from a partial note can be committed. Check that the
         # remaining slices can fit before buying any one of them. Reserve only
         # the actual attempt, including on retries and concurrent workers.
-        bounded = settings.openai_embedding_budget_db is not None and len(texts) > self.OPENAI_BATCH_LIMIT
-        remaining = _input_token_bound(texts) if bounded else 0
-        for start in range(0, len(texts), self.OPENAI_BATCH_LIMIT):
-            sub = texts[start : start + self.OPENAI_BATCH_LIMIT]
-            if bounded:
-                remaining -= _input_token_bound(sub)
+        size = self.OPENAI_BATCH_LIMIT
+        costs = []
+        if settings.openai_embedding_budget_db is not None and len(texts) > size:
+            # An odd Large token count rounds up separately on every POST.
+            costs = [
+                embedding_budget.charge_units(
+                    settings.openai_embedding_model, _input_token_bound(texts[start : start + size])
+                )
+                for start in range(0, len(texts), size)
+            ]
+        remaining = sum(costs)
+        for start in range(0, len(texts), size):
+            if costs:
+                remaining -= costs[start // size]
             out.extend(await self._post(
-                sub, following_tokens=remaining, check_document=check_document
+                texts[start : start + size], following_units=remaining, check_document=check_document
             ))
         return out
 
@@ -1950,7 +1992,7 @@ async def _require_tei_verified() -> None:
     raise RuntimeError(f"TEI embedding withheld: {state.reason}")
 
 
-def _tei_number_ok(value: object) -> bool:
+def _vector_number_ok(value: object) -> bool:
     """A finite JSON number. `bool` is an `int` to Python and is not one here;
     a JSON integer too large for a float must answer False, not raise."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -1981,7 +2023,7 @@ def _parse_tei_vectors(
             raise RuntimeError(
                 f"TEI vector {index} has width {len(row)}, expected {width}"
             )
-        if not all(_tei_number_ok(element) for element in row):
+        if not all(_vector_number_ok(element) for element in row):
             raise RuntimeError(
                 f"TEI vector {index} holds a non-numeric or non-finite element"
             )

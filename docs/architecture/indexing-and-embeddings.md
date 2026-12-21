@@ -337,7 +337,7 @@ deliberate surrounding whitespace cannot be matched.
 
 ### Shared OpenAI embedding spend limit
 
-The standard OpenAI API's `text-embedding-3-small` model can use a shared
+The standard OpenAI API’s Small and Large embedding models can use a shared
 spend ledger. Set all three environment variables on every participating
 app container. Leaving them all unset preserves the default provider
 behavior.
@@ -379,8 +379,11 @@ the reservation.
 Each outbound attempt reserves one input token per UTF-8 byte in the actual
 query or indexing payload, with a minimum of one token per input. This
 includes any query instruction, every batch slice and each retry. Accounting
-uses the [standard price](https://developers.openai.com/api/docs/models/text-embedding-3-small)
-of $0.02 per million input tokens before credits. Recheck that price before
+uses the standard prices before credits, $0.02 per million input tokens for
+[`text-embedding-3-small`](https://developers.openai.com/api/docs/models/text-embedding-3-small)
+and $0.13 for
+[`text-embedding-3-large`](https://developers.openai.com/api/docs/models/text-embedding-3-large).
+Recheck those prices before
 enrollment or an upgrade. If the price changes, pause these workers and
 account for previous spending before changing the conversion. The
 ledger releases excess reservation only after a valid response for the
@@ -389,6 +392,30 @@ the bound. Timeout, cancellation, errors and unverifiable usage keep the
 conservative charge. In-flight attempts belong to the week in which they
 were reserved. A warning logs once per week when reservations and recorded
 spend first reach half of the allowance.
+
+The v2 ledger keeps its monetary unit of $0.00000002, equal to one Small
+token. The historical `token_limit` and `spent` columns count these units.
+Each Large POST costs 13 units for two tokens, rounded up independently
+for the reservation and settlement. That overstates cost by at most
+$0.00000001 per POST. Reservation rows keep the original input bound.
+Unqualified IDs represent Small at its original price. Other rates use
+model- and price-qualified IDs so a late reply can only reduce its own
+charge. Both models share one balance, including during a switch back
+to the previous Small-only build. No schema conversion or re-enrollment
+is required. Guarded requests reject mismatched response models, wrong
+vector widths, non-finite elements and squared norms that become zero or
+non-finite at search precision. Full-size Large uses float32. Indexed
+widths must also survive the halfvec cast on both inputs and queries.
+A rejected vector cannot certify a note
+or release the reservation. An explicit provider spend or
+credit refusal pauses this pass without the ordinary rate-limit retries.
+
+Stop the old writers before changing the model. Apply any pending schema
+upgrades at the old width first. Then run the existing `reset_embeddings`
+script once with the new model and width, while the app is down. Full-size
+Large uses `EMBEDDING_DIMENSIONS=3072` and exact search. Verify the stored
+model fingerprint and physical width before restarting. A restart during
+backfill should resume the pass without repeating the reset.
 
 A note that needs multiple batches must fit as a whole before the first
 request. The ledger checks the remaining inputs on each attempt and reserves

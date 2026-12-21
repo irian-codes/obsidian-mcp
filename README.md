@@ -1961,8 +1961,8 @@ Rough numbers assuming an average note around 1,500 tokens (three
 
 | Model | $/1M tokens | 1k notes | 10k notes | 100k notes |
 | --- | --- | --- | --- | --- |
-| `text-embedding-3-small` | $0.02 | ~$0.05 | ~$0.50 | ~$5.00 |
-| `text-embedding-3-large` | $0.13 | ~$0.30 | ~$3.00 | ~$30.00 |
+| `text-embedding-3-small` | $0.02 | ~$0.03 | ~$0.30 | ~$3.00 |
+| `text-embedding-3-large` | $0.13 | ~$0.20 | ~$1.95 | ~$19.50 |
 
 After the first index, only changed notes are re-embedded. Ongoing
 cost is proportional to edits — pennies a month for a typical vault.
@@ -2296,7 +2296,7 @@ reason.
 | `RERANK_MAX_DOCUMENTS` | `100` | The most documents one rerank call sends (50–200). Every candidate note (at most 50) is sent its best chunk first, then up to three more of its already-fetched chunks in distance order; a note scores the best of its documents. Rerank latency multiplies with it and `RERANK_TIMEOUT_MS`; `50` restores the pre-#402 count. |
 | `RERANK_ALLOW_PLAINTEXT` | `false` | Permit `http` to a non-loopback reranker host. Separate from `EMBEDDING_ALLOW_PLAINTEXT`, which does not cover it. An `https` reranker is verified against `EMBEDDING_CA_FILE` when set, else certifi's bundle. |
 | `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI model. Changing it post-deploy requires `make reset-embeddings`; the server refuses to start until the stored vectors match. See [Switching providers or models](#switching-providers-or-models). |
-| `OPENAI_EMBEDDING_BUDGET_DB`, `OPENAI_EMBEDDING_BUDGET_MODE`, `OPENAI_EMBEDDING_BUDGET_USD` | unset | Optional [shared embedding allowance](docs/architecture/indexing-and-embeddings.md#shared-openai-embedding-spend-limit). Set the absolute path, mode (`migration` or `weekly`) and amount together. Covers indexing and queries on the standard OpenAI small model. Keyword search and edits remain available when it pauses. |
+| `OPENAI_EMBEDDING_BUDGET_DB`, `OPENAI_EMBEDDING_BUDGET_MODE`, `OPENAI_EMBEDDING_BUDGET_USD` | unset | Optional [shared embedding allowance](docs/architecture/indexing-and-embeddings.md#shared-openai-embedding-spend-limit). Set the absolute path, mode (`migration` or `weekly`) and amount together. Covers indexing and queries on the standard OpenAI Small and Large embedding models. Keyword search and edits remain available when it pauses. |
 | `CHUNK_SIZE` | `512` | Approx tokens per chunk (4-char heuristic) |
 | `CHUNK_OVERLAP` | `0` | Token overlap between chunks |
 | `EMBEDDING_EXCLUDE_PATTERNS` | `["*.excalidraw.md","Excalidraw/*"]` | Globs excluded from embedding and vector results. Files remain keyword-searchable. |

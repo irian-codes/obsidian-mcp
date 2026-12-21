@@ -724,7 +724,7 @@ Every refusal is the shared shape from `src/services/refusals.py`: the tool's pr
 | `no_incumbent` | `path`, `nothing_written` | there is nothing to guard here — **call again without `expected_hash`** |
 | `malformed_precondition` | `path`, `nothing_written` | the canonical form is `sha256:<64 lowercase hex>`, and where a valid one comes from |
 | `precondition_unavailable` | `path`, `cap_name`, `cap_bytes`, `nothing_written` | the cap and its value; raising it is an operator action, and the transfer download route is the way to fetch the bytes |
-| `precondition_required` | `path`, `nothing_written`, `current_hash` **only where the tool had already read the incumbent** | read the whole-file hash for `expected_hash` or the task destination’s `to_expected_hash` |
+| `precondition_required` | `path`, `nothing_written`, `current_hash` **only where the tool had already read the incumbent** | read the whole-file hash for `expected_hash` |
 
 `concurrent_write`'s prose is **unchanged** — `File changed while editing: <name>` — with the sentinel appended. Every existing `in` / `startswith` assertion still holds; that is the additive rule, and it is what lets the two windows differ by code rather than by prose shape. A refusal carries **no note content**: no excerpt, no diff, no length. `path` is bounded as every other path-bearing message is.
 
@@ -1875,16 +1875,24 @@ exactly those bytes. Listings do not print a hash: the index's `content_hash`
 raw-byte `sha256:` token and differs for every CRLF note, so a caller acting
 on a suffixed id calls `read_note` first (L18).
 
-**Required mode** (`WRITE_PRECONDITION_REQUIRED=true`). All four task
-writers use the ordinary whole-note precondition ladder. A task id cannot
-detect an edit elsewhere in the note. Cross-note moves require both hashes
-before either publication. Recheck the parent directory's identity for
-each task write and its peer in a move. Resolve the requested path again
-to detect a repointed folder alias even if its old target still exists.
-Compare the root and parent identities and the canonical path. Writes
-still use the original pinned descriptor. A change
-after the last check can still race publication. A partial move in this
-mode asks the caller to stop and report the affected notes.
+**Required mode** (`WRITE_PRECONDITION_REQUIRED=true`, owner decision
+2026-11-10). For `complete_task` and `update_task` with a **bare** id, the
+`(path, id)` pair satisfies the requirement. It is a content precondition on
+the exact line replaced, re-derived from the bytes the rename is bound to, and
+every other byte comes from the current file, so the stale-base overwrite the
+mode exists to stop cannot happen. `add_task` removes no byte and is exempt. A
+supplied hash is still compared (`stale_precondition`). Requiring a hash for
+every task write was rejected: listings carry no file hash, so every write
+would need a `read_note` for no safety gain.
+
+**Folder identity in required mode.** Before each publication the fork
+resolves the requested paths again and compares the root, parent directory
+and canonical path with the original descriptors. This covers all four task
+writers and both paths of a move, even without hashes. Only the pinned
+descriptor is used for writing. A folder change stops the call without
+retrying. If the destination was already written, the move reports a
+partial result and leaves the source intact. A change after the final
+check can still race publication.
 
 **The conflict retry.** When publication reports an in-call conflict **and the
 caller supplied no `expected_hash`**, the tool repeats everything from the read
@@ -2582,8 +2590,9 @@ remove the source copy", and needs exactly one byte-identical copy
 
 **Publication order (D10): destination first, and the source written only
 after a re-check in the same synchronous step.** Phase 1 reads both notes,
-runs both precondition ladders (`expected_hash` for the source and
-`to_expected_hash` for the destination), plans and verifies both off the loop, and
+runs both precondition ladders (`expected_hash` binds the source, a bare id
+satisfies required mode there; `to_expected_hash` binds the destination,
+which is exempt like `add_task`), plans and verifies both off the loop, and
 publishes the destination with `write_file_at(…, expected=)`; an in-call
 conflict without `to_expected_hash` repeats from reading both notes, at most
 3 attempts. The destination is refreshed, then its `modified` event recorded.
@@ -2619,28 +2628,14 @@ told apart from other `OSError`s by type, is a nothing-written `io_failure`
 at the destination (row 6a) and the partial reason `permissions_not_applied`
 at the source (row 14a, not retried, completed by `resume=true`).
 
-**Required hashes.** A cross-note move checks both whole files after planning
-and again before source removal. The latter check compares the destination
-against the newly published bytes, or the original bytes on a resume.
-Each peer check also verifies that the peer's parent still resolves to
-its anchored directory. The fresh descriptor is used only for comparison.
-A failed check before either publication leaves both notes untouched by this
-call. A change after publication can leave two copies. These checks cannot
-make writes to two files atomic.
-
 **Partial outcomes (D11).** Every stop after the destination publication is
 `task_move_incomplete`: `disposition="partial"`, never `nothing_written`, its
 prose a fixed shape — `destination:` and `source:` lines stating only what
 this call verified (it never says the source holds the task unless a re-read
 found it there; a source it did not write is "this call did not change it";
-a destination line says when it was re-checked), a `complete with:` line,
-the destination's `content_hash` when published and `index (destination): …`.
-When hashes are required, both partial and uncertain results tell the agent
-to stop and report. A successful insertion followed by drift is identified
-as an earlier publication. Its hash records that insertion and cannot
-authorize recovery. Any authorized recovery needs both current hashes.
-Optional mode names the exact recovery call (string arguments as ASCII-only
-JSON). In that mode every completing call omits
+a destination line says when it was re-checked; review r4), a `complete with:` line naming the exact call that finishes
+the move (string arguments as ASCII-only JSON), the destination's
+`content_hash` and `index (destination): …`. Every completing call omits
 `to_expected_hash` or passes a fresh one, and the line says so when the call
 supplied one. No completing call repeats the original `expected_hash` (a
 concurrent source edit makes it stale); one helper (`_completing_call`)

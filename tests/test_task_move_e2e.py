@@ -335,56 +335,23 @@ def test_a_stale_source_hash_names_the_source(world):
     assert payload_of(out)["path"] == "Inbox.md"
 
 
-def test_required_mode_binds_both_notes(world, monkeypatch):
+@pytest.mark.parametrize("source_hash,dest_hash", [(False, False), (False, True), (True, False), (True, True)])
+def test_required_mode_bare_id_accepts_optional_hashes(world, monkeypatch, source_hash, dest_hash):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     key = setup_pair(world)
     src, dst = "Inbox.md", "Projects/Money.md"
-    original = read(world, dst)
-    for a, b, code in [
-        (None, h(original), "precondition_required"),
-        (h(INBOX), None, "precondition_required"),
-        (h(INBOX), h("stale"), "stale_precondition"),
-        (h("stale"), h(original), "stale_precondition"),
-    ]:
-        out = run(tools.move_task_impl(src, key, dst, expected_hash=a, to_expected_hash=b))
-        assert code_of(out) == code, out
-        if a == h(INBOX):
-            assert "to_expected_hash" in out
-        if code == "stale_precondition":
-            assert "Stop and report" in out and "resend" not in out
-        assert (read(world, src), read(world, dst)) == (INBOX, original)
-    out = run(tools.move_task_impl(src, key, dst, expected_hash=h(INBOX), to_expected_hash=h(original)))
+    a = h(INBOX) if source_hash else None
+    b = h(MONEY) if dest_hash else None
+    for bad_a, bad_b, path in [(h("stale"), b, src), (a, h("stale"), dst)]:
+        out = run(tools.move_task_impl(src, key, dst, expected_hash=bad_a, to_expected_hash=bad_b))
+        assert code_of(out) == "stale_precondition" and payload_of(out)["path"] == path
+        assert (read(world, src), read(world, dst)) == (INBOX, MONEY)
+    out = run(tools.move_task_impl(src, key, dst, expected_hash=a, to_expected_hash=b))
     assert code_of(out) is None, out
-    assert read(world, "Projects/Money.md") == MOVED_MONEY
+    assert (read(world, src), read(world, dst)) == (LEFT_INBOX, MOVED_MONEY)
 
 
-@pytest.mark.parametrize("resume", [False, True])
-def test_strict_peer_change_while_planning_blocks_first_publication(world, monkeypatch, resume):
-    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
-    key = setup_pair(world)
-    src, dst = "Inbox.md", "Projects/Money.md"
-    if resume:
-        write(world, dst, MOVED_MONEY)
-    original = tools.task_write.plan_move
-    peer = dst if resume else src
-    changed = read(world, peer) + "\n# Another edit\n"
-
-    def race(*args):
-        plan = original(*args)
-        write(world, peer, changed)
-        return plan
-
-    monkeypatch.setattr(tools.task_write, "plan_move", race)
-    out = run(tools.move_task_impl(src, key, dst, resume=resume,
-                                   expected_hash=h(INBOX), to_expected_hash=h(read(world, dst))))
-    assert code_of(out) == "concurrent_write", out
-    assert payload_of(out)["path"] == peer and payload_of(out)["nothing_written"] is True
-    assert read(world, peer) == changed
-    assert read(world, src if resume else dst) == (INBOX if resume else MONEY)
-    assert world.events == []
-
-
-def test_strict_destination_drift_after_insert_preserves_source(world, monkeypatch):
+def test_required_mode_keeps_unrelated_destination_edit(world, monkeypatch):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     key = setup_pair(world)
     src, dst = "Inbox.md", "Projects/Money.md"
@@ -392,21 +359,23 @@ def test_strict_destination_drift_after_insert_preserves_source(world, monkeypat
 
     async def intervening_edit(*args):
         await record(*args)
-        write(world, dst, MOVED_MONEY + "\n# Another edit\n")
+        if read(world, dst) == MOVED_MONEY:
+            write(world, dst, MOVED_MONEY + "\n# Another edit\n")
 
     monkeypatch.setattr(tools, "_record_note_events", intervening_edit)
-    out = run(tools.move_task_impl(src, key, dst, expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
-    assert code_of(out) == "task_move_incomplete" and "stop and report" in out
-    assert payload_of(out)["reason"] == "destination_changed"
-    assert read(world, src) == INBOX
+    out = run(tools.move_task_impl(src, key, dst))
+    assert code_of(out) is None, out
+    assert read(world, src) == LEFT_INBOX
     assert read(world, dst) == MOVED_MONEY + "\n# Another edit\n"
-    assert "this call inserted the task" in line_of(out, "destination:")
-    assert f"destination content_hash at insertion: {h(MOVED_MONEY)}" in out
-    assert "destination content_hash:" not in out
+
+
+@pytest.fixture(params=[False, True], ids=["no_hashes", "both_hashes"])
+def move_hashes(request):
+    return {"expected_hash": h(INBOX), "to_expected_hash": h(MONEY)} if request.param else {}
 
 
 @pytest.mark.parametrize("replacement", [False, True])
-def test_strict_destination_parent_rename_stops_source_removal(world, monkeypatch, replacement):
+def test_strict_destination_parent_rename_stops_source_removal(world, monkeypatch, move_hashes, replacement):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     key = setup_pair(world)
     src, dst = "Inbox.md", "Projects/Money.md"
@@ -420,16 +389,16 @@ def test_strict_destination_parent_rename_stops_source_removal(world, monkeypatc
                 write(world, dst, MOVED_MONEY)
 
     monkeypatch.setattr(tools, "_record_note_events", rename_parent)
-    out = run(tools.move_task_impl(src, key, dst, expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
+    out = run(tools.move_task_impl(src, key, dst, **move_hashes))
     assert code_of(out) == "task_move_incomplete", out
-    assert payload_of(out)["reason"] == "destination_changed"
+    assert payload_of(out)["reason"] == "destination_unverified"
     assert read(world, src) == INBOX
     assert (world.root / dst).exists() is replacement
     assert read(world, "Archived/Money.md") == MOVED_MONEY
 
 
 @pytest.mark.parametrize("replacement", [False, True])
-def test_strict_source_parent_rename_after_insert_leaves_both_copies(world, monkeypatch, replacement):
+def test_strict_source_parent_rename_after_insert_leaves_both_copies(world, monkeypatch, move_hashes, replacement):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     src, dst = "Current/Inbox.md", "Projects/Money.md"
     write(world, src, INBOX)
@@ -445,8 +414,8 @@ def test_strict_source_parent_rename_after_insert_leaves_both_copies(world, monk
 
     monkeypatch.setattr(tools, "_record_note_events", rename_source)
     out = run(tools.move_task_impl(src, key_of(TASK), dst,
-                                   expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
-    assert code_of(out) == "task_move_incomplete" and "stop and report" in out
+                                   **move_hashes))
+    assert code_of(out) == "task_move_incomplete"
     assert payload_of(out)["reason"] == "concurrent_write"
     assert read(world, "Archive/Inbox.md") == INBOX
     assert (world.root / src).exists() is replacement
@@ -456,7 +425,7 @@ def test_strict_source_parent_rename_after_insert_leaves_both_copies(world, monk
     assert order(world) == [("refresh", dst), ("event", dst)]
 
 
-def test_strict_destination_parent_replaced_before_insert_writes_nothing(world, monkeypatch):
+def test_strict_destination_parent_replaced_before_insert_writes_nothing(world, monkeypatch, move_hashes):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     key = setup_pair(world)
     src, dst = "Inbox.md", "Projects/Money.md"
@@ -469,14 +438,14 @@ def test_strict_destination_parent_replaced_before_insert_writes_nothing(world, 
         return plan
 
     monkeypatch.setattr(tools.task_write, "plan_move", replace_parent)
-    out = run(tools.move_task_impl(src, key, dst, expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
+    out = run(tools.move_task_impl(src, key, dst, **move_hashes))
     assert code_of(out) == "concurrent_write" and payload_of(out)["path"] == dst
     assert read(world, "Archive/Money.md") == read(world, dst) == MONEY
     assert read(world, src) == INBOX and world.events == []
 
 
 @pytest.mark.parametrize("peer", ["source", "destination"])
-def test_strict_move_rechecks_requested_alias_for_each_peer(world, monkeypatch, peer):
+def test_strict_move_rechecks_requested_alias_for_each_peer(world, monkeypatch, move_hashes, peer):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     src, dst = "Current/Inbox.md", "Current/Money.md"
     for folder in ("First", "Second"):
@@ -508,33 +477,15 @@ def test_strict_move_rechecks_requested_alias_for_each_peer(world, monkeypatch, 
     # Only the peer uses the alias. The file to publish keeps its real path.
     out = run(tools.move_task_impl(src if peer == "source" else "First/Inbox.md",
                                    key_of(TASK), dst if peer == "destination" else "First/Money.md",
-                                   expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
+                                   **move_hashes))
     assert read(world, "First/Inbox.md") == read(world, "Second/Inbox.md") == INBOX
     if peer == "source":
         assert code_of(out) == "concurrent_write" and world.events == []
         assert read(world, "First/Money.md") == read(world, "Second/Money.md") == MONEY
     else:
         assert code_of(out) == "task_move_incomplete"
-        assert payload_of(out)["reason"] == "destination_changed"
+        assert payload_of(out)["reason"] == "destination_unverified"
         assert read(world, "First/Money.md") == read(world, "Second/Money.md") == MOVED_MONEY
-
-
-def test_strict_uncertain_destination_publication_does_not_suggest_replay(world, monkeypatch):
-    monkeypatch.setattr(tools.settings, "write_precondition_required", True)
-    key = setup_pair(world)
-    src, dst = "Inbox.md", "Projects/Money.md"
-
-    def lost_reply(n, target):
-        write(world, dst, MOVED_MONEY)
-        raise OSError(errno.EIO, "I/O error")
-
-    writes = write_hook(monkeypatch, lost_reply)
-    out = run(tools.move_task_impl(src, key, dst, expected_hash=h(INBOX), to_expected_hash=h(MONEY)))
-    assert code_of(out) == "publication_uncertain" and out.disposition == "partial"
-    assert "stop and report" in out and "read both notes" in out and "to_expected_hash" in out
-    assert "move_task(" not in out and "resume=true" not in out
-    assert writes == [dst]
-    assert read(world, src) == INBOX and read(world, dst) == MOVED_MONEY
 
 
 @pytest.mark.parametrize("source,line,needle", [
@@ -1320,7 +1271,7 @@ def test_strict_partial_move_stops_and_keeps_source(world, monkeypatch):
     out = run(tools.move_task_impl("Inbox.md", key, dst, expected_hash=h(INBOX),
                                    to_expected_hash=h(read(world, dst))))
     assert code_of(out) == "task_move_incomplete"
-    assert "stop and report" in out
+    assert payload_of(out)["reason"] == "concurrent_write"
     assert (read(world, "Inbox.md"), read(world, dst)) == (INBOX, MOVED_MONEY)
 
 
@@ -1369,7 +1320,8 @@ TWO_SECTIONS = "# Today\n- [ ] a\n    - ctx\n- [ ] b\n# Later\n- [ ] c\n"
 
 
 @pytest.mark.parametrize("alias_role", ["source", "destination", "both", "before_plan", "stable"])
-def test_strict_same_note_move_rechecks_both_requested_paths(world, monkeypatch, alias_role):
+@pytest.mark.parametrize("guarded", [False, True])
+def test_strict_same_note_move_rechecks_both_requested_paths(world, monkeypatch, guarded, alias_role):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     for folder in ("First", "Second"):
         write(world, f"{folder}/Inbox.md", TWO_SECTIONS)
@@ -1406,7 +1358,7 @@ def test_strict_same_note_move_rechecks_both_requested_paths(world, monkeypatch,
     src = via_alias if alias_role in ("source", "both", "before_plan") else direct
     dst = direct if alias_role == "source" else via_alias
     out = run(tools.move_task_impl(src, key_of("- [ ] a"), dst, to_section="Later",
-                                   expected_hash=h(TWO_SECTIONS)))
+                                   expected_hash=h(TWO_SECTIONS) if guarded else None))
     assert read(world, "Second/Inbox.md") == TWO_SECTIONS
     if alias_role == "stable":
         assert code_of(out) is None, out

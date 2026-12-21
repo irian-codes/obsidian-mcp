@@ -374,6 +374,17 @@ def move_hashes(request):
     return {"expected_hash": h(INBOX), "to_expected_hash": h(MONEY)} if request.param else {}
 
 
+def assert_folder_partial(out, path):
+    assert code_of(out) == "task_move_incomplete"
+    assert "nothing_written" not in payload_of(out)
+    assert "this call wrote the task" in line_of(out, "destination:")
+    assert "did not remove" in line_of(out, "source:")
+    assert f"original folder for `{path}`" in out
+    assert "another writer changed it" not in out
+    assert "content_hash at insertion: " + h(MOVED_MONEY) in out
+    assert "move_task(" not in out and "resume=true" not in out
+
+
 @pytest.mark.parametrize("replacement", [False, True])
 def test_strict_destination_parent_rename_stops_source_removal(world, monkeypatch, move_hashes, replacement):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
@@ -390,7 +401,7 @@ def test_strict_destination_parent_rename_stops_source_removal(world, monkeypatc
 
     monkeypatch.setattr(tools, "_record_note_events", rename_parent)
     out = run(tools.move_task_impl(src, key, dst, **move_hashes))
-    assert code_of(out) == "task_move_incomplete", out
+    assert_folder_partial(out, dst)
     assert payload_of(out)["reason"] == "destination_unverified"
     assert read(world, src) == INBOX
     assert (world.root / dst).exists() is replacement
@@ -415,7 +426,7 @@ def test_strict_source_parent_rename_after_insert_leaves_both_copies(world, monk
     monkeypatch.setattr(tools, "_record_note_events", rename_source)
     out = run(tools.move_task_impl(src, key_of(TASK), dst,
                                    **move_hashes))
-    assert code_of(out) == "task_move_incomplete"
+    assert_folder_partial(out, src)
     assert payload_of(out)["reason"] == "concurrent_write"
     assert read(world, "Archive/Inbox.md") == INBOX
     assert (world.root / src).exists() is replacement
@@ -483,7 +494,7 @@ def test_strict_move_rechecks_requested_alias_for_each_peer(world, monkeypatch, 
         assert code_of(out) == "concurrent_write" and world.events == []
         assert read(world, "First/Money.md") == read(world, "Second/Money.md") == MONEY
     else:
-        assert code_of(out) == "task_move_incomplete"
+        assert_folder_partial(out, dst)
         assert payload_of(out)["reason"] == "destination_unverified"
         assert read(world, "First/Money.md") == read(world, "Second/Money.md") == MOVED_MONEY
 

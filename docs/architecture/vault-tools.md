@@ -1,6 +1,6 @@
 # Vault tools: writes, reads, section addressing, size caps
 
-> Deep rationale extracted from `CLAUDE.md`. Read before touching any note or file tool — this is the destructive-write surface.
+> Read before touching any note or file tool — this is the destructive-write surface.
 
 ## MCP initialization and parameter guidance
 

@@ -1,6 +1,6 @@
 # Rate limits: principals, buckets, and the shape of a refusal
 
-> Deep rationale extracted from `AGENTS.md`. Read before touching
+> Read before touching
 > `src/services/rate_limits.py`, `src/services/refusals.py`, the failed-auth
 > budget in `src/mcp_server/auth.py`, the gate order in `_tracked`
 > (`src/mcp_server/tools.py`), or any `MCP_RATE_LIMIT_*` /
@@ -1568,3 +1568,16 @@ means raising the multiplier's default and floor, never loosening the guard.
 - A shared key is a shared bucket. Two agents on one credential contend,
   exactly as they do for the daily quota — an agent that deserves isolation
   deserves its own credential.
+
+## Transport before application admission
+
+The example [Traefik labels](../../docker-compose.yml) deliberately deny
+plaintext machine requests before redirecting browser traffic. The priority
+200 router uses documentation address `192.0.2.0/32` as a deny mechanism.
+Replacing it with a real client range would allow bearer traffic over HTTP.
+Keep the ACME challenge exception when changing the routes. For a different
+proxy, verify the same refusal at the edge.
+
+Registry introspection with `MCP_SANDBOX_MODE=true` skips the API key
+middleware, indexer and dimension checks. A successful tool listing in
+that mode provides no evidence about authentication or index readiness.

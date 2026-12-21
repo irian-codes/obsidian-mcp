@@ -281,10 +281,10 @@ The harness SHALL use only the Python standard library and modules already in `r
 - **THEN** no `requirements*.txt` file or Dockerfile is modified, and the fixture pipeline runs with no `DATABASE_URL` set
 
 ### Requirement: A search-path change SHALL attach a real-data search-eval report comparing baseline and candidate arms
-Any change to retrieval ranking, chunking, embedding model or provider, query parsing, fusion or reranking SHALL attach to its PR the `report.json` of `make search-eval`, run on real data against a restored copy. That report SHALL have `attachable: true`. The incumbent and the candidate SHALL be arms on the same qrels and snapshot, with the incumbent as `--baseline`. CLAUDE.md's local-gates table SHALL list this gate, and so SHALL say that a non-attachable report may not be attached.
+Any change to retrieval ranking, chunking, embedding model or provider, query parsing, fusion or reranking SHALL attach to its PR the `report.json` of `make search-eval`, run on real data against a restored copy. That report SHALL have `attachable: true`. The incumbent and the candidate SHALL be arms on the same qrels and snapshot, with the incumbent as `--baseline`. AGENTS.md's validation table SHALL list this gate, and so SHALL say that a non-attachable report may not be attached.
 
 #### Scenario: The gate is documented
-- **WHEN** CLAUDE.md's local-gates table is read after this change
+- **WHEN** AGENTS.md's validation table is read after this change
 - **THEN** it has a `make search-eval` row that names the gate as required for search-path changes and gives the real-data invocation
 
 ### Requirement: The harness SHALL ship a replayable hybrid arm whose fusion constant is an arm option

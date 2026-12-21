@@ -1,6 +1,6 @@
 # Control panel
 
-> Deep rationale extracted from `CLAUDE.md`. Read before touching panel templates, flash messages, the admin guards, or the Danger zone.
+> Read before touching panel templates, flash messages, the admin guards, or the Danger zone.
 
 ## The panel CSP, and vendored assets
 
@@ -1207,6 +1207,14 @@ The lifecycle, in one table — one implementation per phase:
   is never recorded for a session that only ever POSTs; and a stolen cookie
   still works until logout, expiry or an account event — this change makes
   those three effective, it does not detect theft.
+
+## Password compatibility
+
+The panel and OAuth use the [same password routines](../../src/auth/passwords.py).
+Both hashing and verification reject NUL bytes and use the first 72 UTF-8 bytes.
+Changing the truncation rule would break existing bcrypt hashes. New hashes
+use the `$2b$` format at cost 12. Preserve the existing verification fixtures
+when changing the dependency or policy.
 
 ## The account page and the self-service password change (#197)
 

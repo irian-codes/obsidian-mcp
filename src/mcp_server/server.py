@@ -1669,7 +1669,7 @@ async def complete_task(
     next occurrence.
 
     `dry_run=true` returns the diff and the new line(s) and writes nothing.
-    `expected_hash` is required in strict mode and binds the whole note (refused
+    `expected_hash` is optional otherwise and binds the whole note (refused
     `stale_precondition` if it changed). Without it, a change made by someone
     else during the call is retried from a fresh read, at most 3 attempts,
     then refused `concurrent_write`.
@@ -1747,7 +1747,7 @@ async def update_task(
     Only the named fields change: a value is replaced where it stands, an
     added field goes into the trailing emoji fields, and every other
     character of the line and the note is kept. Plain checkboxes work;
-    optional Tasks-plugin fields are added as you set them. `text` replaces the
+    Tasks-plugin fields are added as you set them. `text` replaces the
     description's words and keeps its tags; only `remove_tags` removes a tag
     (whole tags, case-insensitive). `status`: `open` (`[ ]`) or `in_progress`
     (`[/]`) drop `✅`/`❌`; `cancelled` (`[-]`) adds `❌ <today>` per your task
@@ -1755,7 +1755,7 @@ async def update_task(
     indented `- <text>` line after everything already under the task.
 
     `dry_run=true` returns the diff and the new line(s) and writes nothing.
-    `expected_hash` is required in strict mode and binds the whole note (refused
+    `expected_hash` is optional otherwise and binds the whole note (refused
     `stale_precondition` if it changed). Without it, a change made by someone
     else during the call is retried from a fresh read, at most 3 attempts,
     then refused `concurrent_write`. A call that would change nothing answers
@@ -1850,7 +1850,8 @@ async def add_task(
     (the write stands).
 
     `dry_run=true` returns the diff, the new line(s) and the similar tasks,
-    and writes nothing. `expected_hash` is required in strict mode and
+    and writes nothing. `expected_hash` is optional, even where the deployment
+    requires preconditions (adding a line removes nothing); when given it
     binds the whole note (refused `stale_precondition` if it changed).
     Without it, a change made by someone else during the call is retried from
     a fresh read, at most 3 attempts, then refused `concurrent_write`.
@@ -1925,8 +1926,8 @@ async def move_task(
     hold the moved lines; otherwise the source is left alone. A stop after
     the destination was written answers `task_move_incomplete` (partial,
     never `nothing_written`): its `destination:` and `source:` lines state
-    only what was checked, its `complete with:` line describes recovery,
-    and the sentinel carries `destination_path`,
+    only what was checked, its `complete with:` line names the exact call
+    that finishes the move, and the sentinel carries `destination_path`,
     `source_id`, `destination_id` and `reason`. One window remains: an
     outside save of an older destination while the source is being written
     can lose the task.
@@ -1939,8 +1940,9 @@ async def move_task(
     `resume_unmatched`); never with `allow_duplicate`, `to_section` or one
     note.
 
-    `dry_run=true` returns both diffs and writes nothing. A hash for each
-    distinct note is required in strict mode. Otherwise an in-call change is
+    `dry_run=true` returns both diffs and writes nothing. Each hash is
+    optional (where preconditions are required, a bare id satisfies them and
+    the destination is exempt); a change by someone else during the call is
     retried from a fresh read, at most 3 attempts, unless that note's hash
     was given. The response gives the moved task's new line and id (the
     key is kept; `.<i>of<n>` suffixes may renumber), each `content_hash`

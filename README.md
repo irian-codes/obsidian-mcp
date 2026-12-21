@@ -746,13 +746,20 @@ requires it on the supported destructive calls; enable this only after
 clients supply tokens. Creation is exempt and refuses a supplied token
 as `no_incumbent`. Files above their read cap cannot be guarded.
 
-In required mode, read the note before any task write. Pass its whole-note
-`content_hash` as `expected_hash`, even for a bare task id or `add_task`.
-For a cross-note `move_task`, also pass the destination's hash as
-`to_expected_hash`. The server rechecks both notes before each write.
-If the destination was written and the source changed, the task can be in
-both notes. Report the partial move and wait for a decision. A suffixed id
-requires a source hash in every mode.
+The task write tools take the same optional `expected_hash`. In required
+mode, `complete_task` and `update_task` with a plain task id need no
+hash: the id names exactly one line in the bytes the write replaces,
+and the rest of the note is spliced from the current file, so the write
+cannot carry a stale copy of the note back. `add_task` removes nothing
+and is exempt. An id with an occurrence suffix (`<key>.2of3`) needs
+`expected_hash` in every mode. `move_task` binds each note separately:
+`expected_hash` the source (a plain id satisfies required mode there) and
+`to_expected_hash` the destination, which is exempt like `add_task`.
+
+In required mode this fork also rechecks task folders and aliases before
+publication, including both paths of a move. A changed folder stops the
+operation even without a hash. After a partial move, inspect both notes
+and report the result before attempting recovery.
 
 ### File transfer
 `write_file` needs bytes the agent already has. The standard transfer
@@ -1427,8 +1434,8 @@ together when more guidance is needed, for example
 ## Versioning and compatibility
 
 The following release history describes upstream. This fork requires
-`client` for `get_vault_guide`, adds tools, and applies strict preconditions
-to task writes. Refresh client schemas when adopting it.
+`client` for `get_vault_guide` and adds tools. Refresh client schemas
+when adopting it.
 
 - **The wire form is pinned.** The default list combines upstream's
   `tests/fixtures/tools_list_full_v3.json` with the deliberate changes in
@@ -2260,7 +2267,7 @@ reason.
 | `CHATGPT_FILE_PROBE_ENABLED` | `false` | Register the memory-only `inspect_chatgpt_file` native ChatGPT diagnostic after restart; 4 MiB / 15 s download bounds, no vault writes. See [native file diagnostic](docs/architecture/file-transfer.md#native-chatgpt-file-diagnostic). |
 | `CHATGPT_IMAGE_IMPORT_ENABLED` | `false` | Register checksum-confirmed native PNG/JPEG import to a new path; no overwrite, public origin or re-encoding. Uses `MAX_FILE_WRITE_BYTES`. |
 | `VAULT_ALLOW_NAMED_STAGING_FALLBACK` | `false` | Accept named staging on filesystems without `O_TMPFILE`. One flag, both write paths. See [System requirements](#system-requirements). |
-| `WRITE_PRECONDITION_REQUIRED` | `false` | Require `expected_hash` on supported destructive calls. Creation is exempt; enable after clients adopt read hashes. All task writes require hashes in this mode (see [Guarding edits against stale reads](#guarding-edits-against-stale-reads)). |
+| `WRITE_PRECONDITION_REQUIRED` | `false` | Require `expected_hash` on supported destructive calls. Creation is exempt; enable after clients adopt read hashes. A task write with a plain task id satisfies it, and `add_task` is exempt (see [Guarding edits against stale reads](#guarding-edits-against-stale-reads)). |
 | `TASKS_DEFAULT_TIMEZONE` | `UTC` | The timezone in which the task tools resolve `today` and relative dates (`+7d`), and date a completion, cancellation or created field, for every caller who has not saved one on the panel's Tasks card. An IANA name such as `Europe/Berlin`. A name this build does not know, or a host-only name such as `localtime`, **refuses startup**, and refuses the migration step too, since it loads the same settings. |
 | `TASKS_SET_DONE_DATE` | `true` | `complete_task` adds `✅ <date>`. The Tasks plugin's "Set done date on every completed task", with its default. |
 | `TASKS_SET_CANCELLED_DATE` | `true` | `update_task(status="cancelled")` adds `❌ <date>`. The plugin's "Set cancelled date on every cancelled task". |

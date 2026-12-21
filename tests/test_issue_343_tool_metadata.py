@@ -421,7 +421,10 @@ def test_the_guardable_set_is_every_expected_hash_tool_but_create_note():
     """Guard the parametrisation: a tool that gains `expected_hash` later must
     join the list (or be argued out of it here), not slip past unqualified.
 
-    Task descriptions separately name the strict mode rule."""
+    The task write tools (#428) are argued out: under required mode the
+    `(path, id)` pair satisfies the precondition (`add_task` is exempt), so
+    "optional by default … unless the deployment requires it" would be false
+    for them; their own rule is pinned below."""
     accepting = {
         t.name for t in listed() if "expected_hash" in t.parameters["properties"]
     }
@@ -430,9 +433,13 @@ def test_the_guardable_set_is_every_expected_hash_tool_but_create_note():
 
 @pytest.mark.parametrize("name", TASK_WRITE_TOOLS)
 def test_the_task_write_tools_state_their_precondition_rule(name):
+    """D3: a suffixed id needs `expected_hash` in every mode; `add_task` takes
+    one optionally even where the deployment requires preconditions."""
     text = _normalised(description(name))
-    assert "required in strict mode" in text
-    if name != "add_task":
+    assert not _OPTIONAL_CLAUSE.search(text)
+    if name == "add_task":
+        assert "optional, even where the deployment requires preconditions" in text
+    else:
         assert "accepted only with `expected_hash`" in text
         assert "`precondition_required`" in text
         assert "`read_note`" in text

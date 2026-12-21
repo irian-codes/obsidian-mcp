@@ -229,7 +229,9 @@ def test_a_read_only_credential_is_refused_and_nothing_is_written(world):
 # ── the write path, end to end over a real file ─────────────────────────────
 
 
-def test_required_mode_rechecks_task_parent_after_planning(world, monkeypatch):
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.parametrize("writer", ["complete", "update", "add"])
+def test_required_mode_rechecks_task_parent_after_planning(world, monkeypatch, guarded, writer):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     original = "- [ ] Send invoice\n"
     path = "Current/Alpha.md"
@@ -242,15 +244,22 @@ def test_required_mode_rechecks_task_parent_after_planning(world, monkeypatch):
         return await confirm(*args, **kwargs)
 
     monkeypatch.setattr(tools, "_confirmed_publication", replace_parent)
-    out = run(tools.complete_task_impl(path, key_of("- [ ] Send invoice"),
-                                       expected_hash=content_hash_for_bytes(original.encode())))
+    token = content_hash_for_bytes(original.encode()) if guarded else None
+    key = key_of(original.rstrip())
+    if writer == "complete":
+        out = run(tools.complete_task_impl(path, key, expected_hash=token))
+    elif writer == "update":
+        out = run(tools.update_task_impl(path, key, due="today", expected_hash=token))
+    else:
+        out = run(tools.add_task_impl(path, "New task", expected_hash=token))
     assert code_of(out) == "concurrent_write"
     assert read(world, "Archive/Alpha.md") == read(world, path) == original
     assert world.events == []
 
 
 @pytest.mark.parametrize("retarget", [False, True])
-def test_required_mode_rechecks_the_requested_folder_alias(world, monkeypatch, retarget):
+@pytest.mark.parametrize("guarded", [False, True])
+def test_required_mode_rechecks_the_requested_folder_alias(world, monkeypatch, guarded, retarget):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     original = "- [ ] Send invoice\n"
     write(world, "First/Alpha.md", original)
@@ -267,7 +276,7 @@ def test_required_mode_rechecks_the_requested_folder_alias(world, monkeypatch, r
 
     monkeypatch.setattr(tools, "_confirmed_publication", verify)
     out = run(tools.complete_task_impl("Current/Alpha.md", key_of("- [ ] Send invoice"),
-                                       expected_hash=content_hash_for_bytes(original.encode())))
+                                       expected_hash=content_hash_for_bytes(original.encode()) if guarded else None))
     assert read(world, "Second/Alpha.md") == original
     if retarget:
         assert code_of(out) == "concurrent_write"
@@ -470,18 +479,18 @@ def test_add_task_dry_run_lists_similar_and_writes_nothing(world):
     (tools.update_task_impl, {"priority": "high"}),
     (tools.add_task_impl, {}),
 ])
-def test_required_mode_binds_the_whole_note(world, monkeypatch, tool, kwargs):
+@pytest.mark.parametrize("guarded", [False, True])
+def test_required_mode_honors_optional_hash(world, monkeypatch, tool, kwargs, guarded):
     monkeypatch.setattr(tools.settings, "write_precondition_required", True)
     original = "- [ ] a\n"
     current = original + "other edit\n"
     write(world, "A.md", current)
     arg = "new task" if tool is tools.add_task_impl else key_of("- [ ] a")
-    for token, code in [(None, "precondition_required"),
-                        (content_hash_for_bytes(original.encode()), "stale_precondition")]:
-        out = run(tool("A.md", arg, expected_hash=token, **kwargs))
-        assert code_of(out) == code, out
-        assert read(world, "A.md") == current
-    out = run(tool("A.md", arg, expected_hash=content_hash_for_bytes(current.encode()), **kwargs))
+    out = run(tool("A.md", arg, expected_hash=content_hash_for_bytes(original.encode()), **kwargs))
+    assert code_of(out) == "stale_precondition", out
+    assert read(world, "A.md") == current
+    token = content_hash_for_bytes(current.encode()) if guarded else None
+    out = run(tool("A.md", arg, expected_hash=token, **kwargs))
     assert code_of(out) is None, out
     assert "other edit" in read(world, "A.md") != current
 
@@ -508,7 +517,9 @@ def conflicting_publisher(monkeypatch, world, conflicts: int, rel="A.md"):
 
 
 @pytest.mark.parametrize("conflicts", [1, 2])
-def test_a_conflict_without_a_hash_is_retried_from_a_fresh_read(world, monkeypatch, conflicts):
+@pytest.mark.parametrize("required", [False, True])
+def test_a_conflict_without_a_hash_is_retried_from_a_fresh_read(world, monkeypatch, conflicts, required):
+    monkeypatch.setattr(tools.settings, "write_precondition_required", required)
     write(world, "A.md", "- [ ] a\n")
     calls = conflicting_publisher(monkeypatch, world, conflicts)
     out = run(tools.complete_task_impl("A.md", key_of("- [ ] a")))

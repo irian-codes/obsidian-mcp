@@ -102,7 +102,7 @@ async def test_oracle_capture(vault_root):
     baseline = {t["name"]: t for t in json.loads(V3.read_text())["tools"]}
     changed = [t for t in result["tools"] if t != baseline.get(t["name"])]
     assert {t["name"] for t in changed} == {
-        "get_vault_guide", "delete_empty_folder_tree", "complete_task", "add_task", "update_task", "move_task"
+        "get_vault_guide", "delete_empty_folder_tree"
     }
     ORACLE.write_text(
         json.dumps(changed, sort_keys=True, indent=1, ensure_ascii=False) + "\n",

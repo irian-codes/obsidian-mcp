@@ -36,11 +36,14 @@ strict JSON/schema, safe lexical paths and exact case-sensitive selectors;
 There is no bundled primer, implicit instruction filename, include expansion,
 index lookup, content cache or compatibility mode. Operators own guide text.
 
-Order is base files → every requested topic's common files → each requested
-topic's exact matching client additions; first-occurrence path deduplication
-also covers duplicate topics. A client addition is an AND selection, never a
-global client package. The catalog lists configured topics/client selectors;
-it does not load them. A valid unmatched client gets common files. Caller
+With no topics or an empty list, return the catalog and base files for the
+current vault. For nonempty topics, begin with a single reminder to load
+that vault's base in this conversation. Omit the catalog and all base paths,
+including overlaps. Return common files in request order, then additions
+matching both the topic and exact client. Deduplicate at first occurrence.
+A valid unmatched client gets common files only. A selection with no
+additional files returns just the reminder. The server stores no read state.
+Caller
 `client` is context only, never a principal or an authorization boundary.
 
 Missing configuration leaves startup available but guide calls return a typed
@@ -57,7 +60,7 @@ read semantics; escape/hidden targets refuse. Full strict UTF-8 text includes
 frontmatter and preserves line endings. Missing/unreadable/empty/unsafe/invalid
 UTF-8/over-byte-cap files return a typed `validation_failed` incomplete-guide
 refusal, omitting all previously assembled file content and OS error details.
-The complete response (catalog, labels and files) must fit
+The complete response (catalog or reminder, labels and files) must fit
 `MAX_READ_RESPONSE_CHARS`; otherwise `size_limit` refuses the whole guide.
 There is no successful partial or truncated guide. These are post-body outcomes
 with the existing usage attribution. File reads are sequential, not a multi-file
@@ -339,7 +342,7 @@ caller while a later publication refusal keeps usage-marker precedence.
 See [usage attribution](usage-attribution.md) for the post-body register.
 
 - `create_note(path, content, expected_hash=None)` — create a new note (atomic write). `expected_hash` is accepted and always refused as `no_incumbent` — see "Write preconditions" below.
-- `edit_note(path, content, append=False, operation=None, find=None, section=None, replace_all=False, dry_run=False, replace_frontmatter=False, expected_hash=None)` — four mutually exclusive modes (full-replace, append, find/replace, section). `dry_run` returns a unified diff without writing; `replace_all` lifts the single-match guard for `find`. Section mode matches ATX headings only and supports `Parent/Child` path-style and `#N` ordinal disambiguation (see "Section addressing" below). Full-replace **preserves an existing valid frontmatter block** and section mode never touches one — see "Frontmatter is preserved unless the caller says otherwise" below.
+- `edit_note(path, content, append=False, operation=None, find=None, section=None, replace_all=False, dry_run=False, replace_frontmatter=False, expected_hash=None)` — four mutually exclusive modes (full-replace, append, find/replace, section). `dry_run` returns a unified diff without writing. File and hunk headers each occupy a separate line. `replace_all` lifts the single-match guard for `find`. Section mode matches ATX headings only and supports `Parent/Child` path-style and `#N` ordinal disambiguation (see "Section addressing" below). Full-replace **preserves an existing valid frontmatter block** and section mode never touches one — see "Frontmatter is preserved unless the caller says otherwise" below.
 - `move_note(from_path, to_path, rewrite_links=False, expected_hash=None)` — rename or relocate a note. Updates `notes_metadata.file_path` and `note_links.target_path` rows for the moved note. With `rewrite_links=True`, also rewrites `[[Old]]` / `[[Old|alias]]` / `[[Old#anchor]]` / `![[Old]]` / `[[folder/Old]]` **and markdown `[text](Old.md)`** forms (the markdown href is regenerated relative to the *linking* note's folder), in every backlink source **and in the moved note's own body** — `rewrite_sources` starts as `[from_rel]`. The rewrites run *after* the `renameat2` commits, so one that fails leaves a **partial success** naming the unrewritten sources (`_rewrite_failure_warning`); the move is not rolled back. The docstring must say so — "the link graph never disagrees with the vault bytes" is only true of the preflight refusal, not of the whole call. The rewrites are planned before anything changes and the plan is bounded twice: a rewrite that would push one source past the 10 MiB note limit refuses the whole move naming that source, and a plan whose originals plus rewrites across all backlink sources would exceed 256 MiB in memory refuses it naming the note count and the limit — both before any file is touched.
 - `delete_note(path, permanent=False, expected_hash=None)` — soft-delete to `.trash/<YYYYMMDD-HHMMSS>-<basename>-<8 hex>` by default (the same non-replacing `renameat2` `delete_file` uses; the hex suffix is what makes two same-second deletes distinct); `permanent=True` unlinks through the parent descriptor. The indexer skips dot-dirs, so search/embedding cleanup happens on the next reindex pass.
 - `set_frontmatter(path, updates, remove=[], expected_hash=None)` — structured YAML frontmatter mutation. Round-trips via `yaml.safe_dump(default_flow_style=False, sort_keys=False, allow_unicode=True)` (does not preserve YAML comments — any `# comment` is lost on the first call; the kwargs used to live in the tool description and moved here under #343). Leaves the body byte-identical. **Refuses a malformed block by name** rather than prepending a second one; only an effective mutation writes.

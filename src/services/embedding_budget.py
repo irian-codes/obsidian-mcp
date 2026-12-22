@@ -181,6 +181,7 @@ class BudgetLedger:
             ).fetchone()
             spent, warned = row if row is not None else (0, 0)
             if cost + max(0, following_units) > self.limit - spent:
+                logger.warning("embedding_budget_refused local")
                 renewal = (
                     " It renews Monday at midnight in Europe/Madrid."
                     if self.mode == "weekly" else ""

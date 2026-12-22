@@ -76,16 +76,35 @@ async def test_bootstrap_is_full_base_only(vault):
 
 
 @pytest.mark.parametrize("client,topics,expected", [
-    ("chatgpt-chat", ["editing"], ["AGENTS.md", "Guides/MCP.md", "Guides/Editing.md", "Guides/Syntax.md"]),
-    ("codex", ["attachments"], ["AGENTS.md", "Guides/MCP.md", "Guides/Attachments.md"]),
-    ("Chatgpt-chat", ["attachments"], ["AGENTS.md", "Guides/MCP.md", "Guides/Attachments.md"]),
-    ("chatgpt-chat", ["attachments", "editing", "syntax", "editing"], ["AGENTS.md", "Guides/MCP.md", "Guides/Attachments.md", "Guides/Editing.md", "Guides/Syntax.md", "Guides/Chat.md"]),
+    ("chatgpt-chat", ["editing"], ["Guides/Editing.md", "Guides/Syntax.md"]),
+    ("codex", ["attachments"], ["Guides/Attachments.md"]),
+    ("Chatgpt-chat", ["attachments"], ["Guides/Attachments.md"]),
+    ("chatgpt-chat", ["attachments", "editing", "syntax", "editing"], ["Guides/Attachments.md", "Guides/Editing.md", "Guides/Syntax.md", "Guides/Chat.md"]),
 ])
 async def test_topic_and_client_selection_deduplicates_in_order(vault, client, topics, expected):
     value = await tools.get_vault_guide_impl(client, topics)
     sources = [line.removeprefix("## Source: ") for line in value.splitlines() if line.startswith("## Source: ")]
     assert sources == expected
+    assert value.startswith("If you haven’t loaded the base guidance for this vault in this conversation, ")
+    assert value.count("call `get_vault_guide` without topics before proceeding.") == 1
+    assert "## Available topics" not in value
+    assert "ROOT-INSTRUCTIONS" not in value and "COMMON-MCP" not in value
     assert ("CHAT-ATTACHMENTS-ONLY" in value) == ("Guides/Chat.md" in expected)
+
+
+async def test_topic_selection_reads_only_requested_sources_and_checks_complete_result(vault, monkeypatch):
+    (vault[0] / "AGENTS.md").unlink()
+    assert_refused(await tools.get_vault_guide_impl("codex", []))
+    text = await tools.get_vault_guide_impl("codex", ["editing"])
+    assert "EDITING-ONLY" in text and "SYNTAX-ONLY" in text
+    monkeypatch.setattr(tools.settings, "max_read_response_chars", len(text))
+    assert await tools.get_vault_guide_impl("codex", ["editing"]) == text
+    monkeypatch.setattr(tools.settings, "max_read_response_chars", len(text) - 1)
+    assert_refused(await tools.get_vault_guide_impl("codex", ["editing"]), "size_limit")
+    (vault[0] / "Guides/Syntax.md").unlink()
+    failure = await tools.get_vault_guide_impl("codex", ["editing"])
+    assert_refused(failure)
+    assert "EDITING-ONLY" not in failure
 
 
 @pytest.mark.parametrize("client,topics", [("", []), ("white space", []), ("/path", []), ("codex\n", []), ("codex", None), ("codex", [""]), ("codex", ["unknown"]), ("codex", ["Editing"])])
@@ -197,7 +216,14 @@ async def test_protocol_requires_client_and_rejects_invalid_schema_before_body(v
             result = await session.call_tool("get_vault_guide", args)
             assert result.isError is True
         assert vault[1] == []
-        assert "ROOT-INSTRUCTIONS" in text(await session.call_tool("get_vault_guide", {"client": "codex"}))
+        async def guide(**kwargs):
+            return text(await session.call_tool("get_vault_guide", {"client": "codex", **kwargs}))
+
+        first = await guide(topics=["editing"])
+        assert "in this conversation" in first and "ROOT-INSTRUCTIONS" not in first
+        bootstrap = await guide()
+        assert "ROOT-INSTRUCTIONS" in bootstrap and bootstrap == await guide(topics=[])
+        assert first == await guide(topics=["editing"])
 
 
 async def test_protocol_fresh_contents_and_selected_tenant_isolation(vault, monkeypatch):

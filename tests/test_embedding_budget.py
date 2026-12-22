@@ -430,6 +430,7 @@ def test_large_weekly_limit_rounds_down_and_warns_once(tmp_path, caplog):
     assert caplog.text.count("reached 50%") == 1
     with pytest.raises(budget.EmbeddingBudgetError, match="Monday"):
         ledger.reserve(1)
+    assert caplog.messages.count("embedding_budget_refused local") == 1
 
 
 def test_concurrent_models_cannot_exceed_one_limit(tmp_path):
@@ -518,7 +519,7 @@ async def test_bad_vector_or_model_is_not_used_or_refunded(configured, monkeypat
     "quota_type", "api_key_spend_limit_exceeded", "insufficient_quota", "project_spend_limit_exceeded",
     "organization_spend_limit_exceeded", "organization_usage_limit_exceeded",
 ])
-async def test_confirmed_hard_stop_does_not_retry(configured, monkeypatch, code):
+async def test_confirmed_hard_stop_does_not_retry(configured, monkeypatch, code, caplog):
     path = configured(100)
     error = {"code": "other", "type": "insufficient_quota"} if code == "quota_type" else {"code": code}
     provider = Mock(return_value=httpx.Response(429, json={"error": error}))
@@ -527,4 +528,5 @@ async def test_confirmed_hard_stop_does_not_retry(configured, monkeypatch, code)
         with pytest.raises(budget.EmbeddingBudgetError, match="spend or credit"):
             await embeddings.get_embedding("q", kind="query")
     provider.assert_called_once()
+    assert caplog.messages.count("embedding_budget_refused provider") == 1
     assert _spent(path) == 3

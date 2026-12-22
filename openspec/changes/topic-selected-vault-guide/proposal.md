@@ -10,8 +10,9 @@ vault.
 
 - **BREAKING:** require `client` on `get_vault_guide`; optional `topics=[]`
   returns configured base files and a generated discovery catalog.
-- Validate `VAULT_GUIDE_CONFIG` JSON file maps; assemble base, requested common
-  topic files, then topic AND client additions with stable deduplication.
+- Validate `VAULT_GUIDE_CONFIG` JSON file maps. Topic calls omit the base,
+  remind callers to load it once per conversation and vault, then return
+  deduplicated common files followed by matching client additions.
 - Refuse missing configuration, bad selectors and incomplete/oversized files;
   retain selected-vault admission, existing read safety and size limits.
 - Remove implicit `CLAUDE.md` lookup and bundled primer output/source.

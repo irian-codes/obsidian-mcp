@@ -26,8 +26,9 @@ the selected MCP service. Content itself is never cached.
 ## Selection and presentation
 
 Validate caller/topic selectors, reject unknown topics before reads, deduplicate
-requested topics, then select base files, all requested common files, and all
-matching topic/client additions. Stable path deduplication retains first
+requested topics, then select either the base with catalog (no topics) or
+the common topic files and matching additions without any base paths.
+Topic responses start with one reminder scoped to this vault and conversation. Stable path deduplication retains first
 occurrence. Valid unmatched clients receive common files. Catalog order follows
 configuration insertion order; selected topic order follows the request.
 Headings, source labels and a map-derived catalog are generated structural text.

@@ -1999,9 +1999,12 @@ absolute paths, backslashes, empty/dot/hidden components or control characters.
 Filesystem containment and visibility guards also apply when files are read.
 
 Call `get_vault_guide(client="codex")` for base files and the generated topic
-catalog. Every call includes base files, requested topic files in request
-order, then matching client additions in requested-topic order. Paths are
-deduplicated at first occurrence. A client addition requires both its enclosing
+catalog once for each vault in a conversation. An empty topic list does the
+same. **Client migration:** calls with topics no longer include the base
+files or catalog. Load the base separately even if you know the topic names.
+Topic calls start with one reminder, then return requested common files and
+matching client additions, each group in request order. They skip paths
+already mapped to the base and deduplicate other paths at first occurrence. A client addition requires both its enclosing
 topic and the exact client match: `chatgpt-chat` attachment additions are absent
 from editing-only/bootstrap calls and other clients' attachment calls.
 Selectors start with an ASCII letter/digit and contain only ASCII letters,
@@ -2014,7 +2017,7 @@ The tool reads each selected file freshly through the selected-vault filesystem
 service and returns its full UTF-8 text, including frontmatter, under a source
 path label. It does not follow links/includes or use the search index or a
 content cache. All instruction body text comes from mapped vault files; the
-server generates only headings, the topic catalog and diagnostics. Reusable
+server generates only headings, the topic catalog, a base reminder and diagnostics. Reusable
 policies and syntax references belong in operator-maintained vault files.
 
 Missing configuration produces an explicit incomplete-guide refusal while
@@ -2022,7 +2025,7 @@ allowing the server's other functions to start. A configured malformed map
 fails settings validation at startup. Missing, unreadable, unsafe, empty or
 invalid UTF-8 files refuse the entire guide without returning partial content.
 `MAX_FILE_READ_BYTES` bounds each read; `MAX_READ_RESPONSE_CHARS` bounds the
-whole assembled response, including labels and catalog. Overflow refuses the
+whole assembled response, including labels and catalog or reminder. Overflow refuses the
 whole guide instead of truncating instructions. Correct the map/files or adjust
 the existing limits, then retry. Configuration/file failures use the existing
 `validation_failed` body-refusal code; aggregate size overflow uses `size_limit`,

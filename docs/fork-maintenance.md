@@ -35,7 +35,8 @@ fixtures as historical records. Review the smaller fork overlay separately.
 
 | Surface | Required behavior | Evidence |
 |---|---|---|
-| Vault guidance | Explicit client and optional topics, complete files, private context, refusal on missing sources | `test_vault_guide.py`, `test_mcp_server_metadata.py` |
+| Vault guidance | Explicit client, separate base and topic responses, one conversation reminder, complete files, refusal on missing selected sources | `test_vault_guide.py`, `test_mcp_server_metadata.py` |
+| Edit previews | File and hunk headers and unterminated lines remain separate. Remove the fork formatter change when upstream covers both cases. | `test_issue_128_edit_note_frontmatter.py` |
 | Note moves | Repair encoded relative Markdown links and qualify wikilinks across folders or on a name collision. Protect the moved note with its hash. Use the current backlink at preflight and report a partial move if it changes afterward. | `test_move_encoded_markdown_links.py`, `test_write_preconditions_notes.py` |
 | Task edits | Keep upstream task IDs, hash exemptions and content retries. In required mode recheck the original folders before writing, including aliases and both paths of a move. Never retry a changed folder. | `test_task_tools_e2e.py`, `test_task_move_e2e.py` |
 | Extra tools | Empty directories only. Keep native attachment inspection and no-clobber image import opt-in. Keep temporary file credentials out of diagnostics. | `test_empty_folder_trees.py`, `test_chatgpt_*.py` |

@@ -1711,6 +1711,7 @@ class OpenAIProvider:
                     "organization_usage_limit_exceeded",
                 }
                 if code in limits or kind in limits:
+                    logger.warning("embedding_budget_refused provider")
                     return embedding_budget.EmbeddingBudgetError(
                         "OpenAI declined embedding due to a spend or credit limit. "
                         "Check provider billing. Keyword search is available."

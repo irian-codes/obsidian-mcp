@@ -157,7 +157,7 @@ _DESTRUCTIVE_OPEN_WORLD = ToolAnnotations(
 # after a truncated read replaces the note with the fragment. Nothing may
 # depend on a client having read this (claude.ai is reported to drop it).
 SERVER_INSTRUCTIONS = (
-    "Markdown vault memory. Start with `get_vault_guide` (client, no topics). "
+    "Markdown vault memory. Start with `get_vault_guide` (client, topics omitted). "
     "Search with `keyword_search` (identifiers), `semantic_search` (paraphrase) "
     "or `hybrid_search` (unsure). Read with `read_note`. `create_note` never "
     "overwrites. Use `edit_note` (`dry_run=true` first) with `expected_hash`, "

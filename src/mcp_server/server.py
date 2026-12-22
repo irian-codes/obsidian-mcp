@@ -157,7 +157,7 @@ _DESTRUCTIVE_OPEN_WORLD = ToolAnnotations(
 # after a truncated read replaces the note with the fragment. Nothing may
 # depend on a client having read this (claude.ai is reported to drop it).
 SERVER_INSTRUCTIONS = (
-    "Markdown vault memory. Start with `get_vault_guide` (client, topics). "
+    "Markdown vault memory. Start with `get_vault_guide` (client, no topics). "
     "Search with `keyword_search` (identifiers), `semantic_search` (paraphrase) "
     "or `hybrid_search` (unsure). Read with `read_note`. `create_note` never "
     "overwrites. Use `edit_note` (`dry_run=true` first) with `expected_hash`, "
@@ -668,10 +668,11 @@ async def get_vault_guide(client: str, topics: list[str] = []) -> str:
     `client` is required: identify the calling application/mode (e.g. `codex`,
     `chatgpt-chat`), not the model. It is caller-declared context, not authority.
     Names are exact, case-sensitive ASCII letters/digits/hyphens/underscores,
-    starting with a letter or digit. Omit `topics` or pass [] for base guidance
-    and the generated topic catalog; request catalog names together as needed.
-    Every call includes base files, requested topic files, then additions whose
-    topic AND client match. An unmatched valid client receives common files.
+    starting with a letter or digit. For each vault in this conversation, first
+    omit `topics` or pass [] to load base guidance and the generated topic catalog.
+    Then request needed topics together. Topic calls omit the base and catalog.
+    They return a reminder, common topic files, then additions whose topic AND client
+    match. An unmatched valid client receives common files only.
     Paths are deduplicated in first-occurrence order. Links/includes in files
     are not followed. Unknown topics or incomplete/oversized guidance refuse
     the whole guide; there is no implicit instruction file or bundled primer.

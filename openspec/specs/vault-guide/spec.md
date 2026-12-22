@@ -46,7 +46,11 @@ SHALL NOT silently substitute any map, instruction file or primer.
 
 ### Requirement: Topic AND client file selection
 
-Every successful call SHALL include base files, then common files for every
+A call without topics or with an empty list SHALL return the catalog and base
+files. A nonempty topic selection SHALL omit the catalog and all base paths,
+even when explicitly repeated. It SHALL start with one reminder to load
+the base for this vault in this conversation if needed. No session state
+is required. The server SHALL then return common files for every
 requested topic in request order, then matching client additions for those
 requested topics in request order. Paths and repeated topics SHALL be
 deduplicated preserving first occurrence. Client additions SHALL require BOTH
@@ -57,22 +61,22 @@ client value SHALL NOT act as authentication or authorization.
 
 #### Scenario: AND match and negative controls
 - **WHEN** `chatgpt-chat` requests both `editing` and `attachments`
-- **THEN** base, common topic files and matching attachment additions SHALL appear
+- **THEN** only common topic files and matching attachment additions SHALL follow the reminder
 - **WHEN** that client requests only editing or bootstrap, or another valid
   client requests attachments
 - **THEN** the Chat attachment addition SHALL be absent
 
 #### Scenario: Stable deduplication and unknown topic
 - **WHEN** files recur across base, requested topics and matching additions
-- **THEN** each mapped path SHALL appear once at its earliest selected position
+- **THEN** base paths SHALL be omitted from topic responses and other paths SHALL appear once at their earliest selected position
 - **WHEN** any requested topic is unknown
 - **THEN** the whole call SHALL refuse without returning base or other files
 
 ### Requirement: Fresh complete selected-vault files only
 
 All instruction body content SHALL come from freshly read selected vault files.
-The server MAY generate headings, source labels, a map-derived topic catalog
-and diagnostics. It SHALL NOT insert bundled primer content, use an implicit
+The server MAY generate headings, source labels, a map-derived topic catalog,
+a conversation reminder and diagnostics. It SHALL NOT insert bundled primer content, use an implicit
 instruction filename, follow includes/links, use index content or cache file
 text. Each selected file SHALL appear in full with its vault-relative source
 label, including frontmatter and original decoded line endings.
@@ -83,7 +87,7 @@ SHALL retain ordinary read behavior. Missing, unreadable, unsafe, empty,
 invalid UTF-8 or over-byte-cap required files SHALL produce an explicit
 incomplete-guide `validation_failed` body refusal containing no partial file
 content. Each read SHALL obey `MAX_FILE_READ_BYTES`; the entire response,
-including catalog and labels, SHALL obey `MAX_READ_RESPONSE_CHARS`. Aggregate
+including catalog or reminder and labels, SHALL obey `MAX_READ_RESPONSE_CHARS`. Aggregate
 overflow SHALL return `size_limit`, never success with truncated instructions.
 No compatibility mode or `VAULT_GUIDE_INCLUDE_PRIMER` option SHALL exist.
 
@@ -96,7 +100,7 @@ No compatibility mode or `VAULT_GUIDE_INCLUDE_PRIMER` option SHALL exist.
 - **WHEN** any selected file is missing, unreadable, empty, unsafe, invalid UTF-8
   or larger than the existing byte cap
 - **THEN** the whole response SHALL be an explicit incomplete-guide refusal
-- **WHEN** complete assembled text, source labels and catalog exceed the
+- **WHEN** complete assembled text, source labels and generated header exceed the
   existing response character cap
 - **THEN** the whole response SHALL refuse with `size_limit`
 - **AND** neither refusal SHALL return already-read instruction text

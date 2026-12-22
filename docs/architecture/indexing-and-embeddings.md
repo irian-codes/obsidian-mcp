@@ -337,6 +337,12 @@ deliberate surrounding whitespace cannot be matched.
 
 ### Shared OpenAI embedding spend limit
 
+With this guard enabled, the application logs `embedding_budget_refused local`
+when the ledger cannot admit the next operation, or
+`embedding_budget_refused provider` for a confirmed provider quota or
+spend refusal. These warning messages contain no request or response data.
+An ordinary retryable rate limit does not produce either signal.
+
 The standard OpenAI API’s Small and Large embedding models can use a shared
 spend ledger. Set all three environment variables on every participating
 app container. Leaving them all unset preserves the default provider

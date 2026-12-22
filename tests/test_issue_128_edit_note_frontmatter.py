@@ -261,6 +261,21 @@ def test_no_valid_block_means_wholesale_without_the_flag(vault, original):
 # ── ordering: compose, then cap, then expected= (D4) ────────────────────────
 
 
+def test_dry_run_separates_headers_and_first_change(vault):
+    write(vault, "n.md", "old\n")
+    diff = asyncio.run(tools.edit_note_impl("n.md", "new\n", dry_run=True))
+    assert diff == "--- n.md\n+++ n.md\n@@ -1 +1 @@\n-old\n+new\n"
+    assert read(vault, "n.md") == "old\n"
+
+
+def test_preview_keeps_unterminated_lines_separate(vault):
+    write(vault, "n.md", "old")
+    diff = asyncio.run(tools.edit_note_impl("n.md", "new", dry_run=True))
+    marker = r"\ No newline at end of file"
+    assert diff.splitlines()[3:] == ["-old", marker, "+new", marker]
+    assert read(vault, "n.md") == "old"
+
+
 def test_dry_run_diffs_the_composed_result_and_writes_nothing(vault):
     original = "---\ntitle: T\n---\nold\n"
     write(vault, "n.md", original)

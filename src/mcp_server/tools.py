@@ -5718,14 +5718,7 @@ async def edit_note_impl(
         if dry_run:
             if new_content == existing:
                 return f"No changes for {path}"
-            import difflib
-            diff = "".join(difflib.unified_diff(
-                existing.splitlines(keepends=True),
-                new_content.splitlines(keepends=True),
-                fromfile=path,
-                tofile=path,
-                lineterm="",
-            ))
+            diff = _preview_diff(path, existing, new_content)
             return diff or f"No changes for {path}"
 
         # #88. Placed after the `dry_run` return above on purpose: a dry run
@@ -9458,15 +9451,19 @@ def _task_recurrence_error(tool: str, value, path: str) -> BodyOutcome | None:
         "Nothing was written.", "recurrence_unsupported", path)
 
 
-def _task_diff(path: str, old: str, new: str) -> str:
+def _preview_diff(path: str, old: str, new: str) -> str:
     import difflib
 
-    # The lines keep their own terminators; the default `lineterm` ends the
-    # `---` / `+++` / `@@` header lines, which `lineterm=""` ran together.
-    return "".join(difflib.unified_diff(
+    # difflib terminates headers, but yields an unterminated final line
+    # verbatim. Keep it separate from the next change without hiding the EOF.
+    lines = difflib.unified_diff(
         old.splitlines(keepends=True), new.splitlines(keepends=True),
         fromfile=path, tofile=path,
-    ))
+    )
+    return "".join(
+        line if line.endswith(("\n", "\r")) else line + "\n\\ No newline at end of file\n"
+        for line in lines
+    )
 
 
 async def _refresh_task_rows(uid: int | None, target, published: bytes):
@@ -9609,7 +9606,7 @@ async def _run_task_write(
                 lines.append("diff:")
                 # The diff BODY is note content (prefixed `+`/`-`/` `, so no
                 # line of it can start a row); only its header names the path.
-                lines.append(_task_diff(_escape_task_path(rel), existing, new_text))
+                lines.append(_preview_diff(_escape_task_path(rel), existing, new_text))
                 return "\n".join(lines)
 
             def publish(c):
@@ -10632,9 +10629,9 @@ def _move_dry_run(plan, src_rel: str, dst_rel: str, src_text: str, dst_text: str
              *_move_lines(plan, plan.removal, src_rel, dst_rel, dst_text, effective, dry_run=True)]
     if plan.insert is not None:
         lines.append("destination diff:")
-        lines.append(_task_diff(_escape_task_path(dst_rel), dst_text, plan.insert.new_text))
+        lines.append(_preview_diff(_escape_task_path(dst_rel), dst_text, plan.insert.new_text))
     lines.append("source diff:")
-    lines.append(_task_diff(_escape_task_path(src_rel), src_text, plan.removal.new_text))
+    lines.append(_preview_diff(_escape_task_path(src_rel), src_text, plan.removal.new_text))
     return "\n".join(lines)
 
 
